@@ -7,6 +7,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Set MUSA_PROFILE=1 to export a CPU+MUSA Chrome trace for the inclusive
 # MUSA_PROFILE_START_STEP..MUSA_PROFILE_END_STEP range. The defaults are 1..1
 # on rank 0, and MUSA_PROFILE_DIR defaults to output_dir/profiler.
+# Set MUSA_PROFILE_RECORD_SHAPES=1 for input shapes and MUSA_PROFILE_WITH_STACK=1 for call stacks.
 # flash_attention_3 uses MATE for both attention passes on MUSA.
 # Use --experts_impl eager to compare against the original expert implementation.
 dataset="${DATASET:-$repo/data/random-8202-seed42.jsonl}"
@@ -24,6 +25,8 @@ export MUSA_PROFILE_START_STEP=${MUSA_PROFILE_START_STEP:-1}
 export MUSA_PROFILE_END_STEP=${MUSA_PROFILE_END_STEP:-1}
 export MUSA_PROFILE_RANK=${MUSA_PROFILE_RANK:-0}
 export MUSA_PROFILE_DIR=${MUSA_PROFILE_DIR:-$output_dir/profiler}
+export MUSA_PROFILE_RECORD_SHAPES=${MUSA_PROFILE_RECORD_SHAPES:-0}
+export MUSA_PROFILE_WITH_STACK=${MUSA_PROFILE_WITH_STACK:-0}
 # Use torch_musa RMSNorm, MLA RoPE and SwiGLU; keep the existing top-4 fusion.
 export MUSA_NATIVE_GLM_KERNELS=${MUSA_NATIVE_GLM_KERNELS:-true}
 export MUSA_ROPE=${MUSA_ROPE:-true}
