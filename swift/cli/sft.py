@@ -16,5 +16,12 @@ if __name__ == '__main__':
     try_init_unsloth()
     from swift.ray_utils import try_init_ray
     try_init_ray()
+    import torch.distributed as dist
+
     from swift.pipelines import sft_main
+    owns_process_group = dist.is_available() and not dist.is_initialized()
     sft_main()
+
+    # Stop MCCL's watchdog while the MUSA runtime is still alive.
+    if owns_process_group and dist.is_initialized() and dist.get_backend() == 'mccl':
+        dist.destroy_process_group()

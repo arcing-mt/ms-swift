@@ -599,7 +599,8 @@ def get_model_processor(
         max_memory: Maximum memory allocation per device.
         attn_impl: Attention implementation. 'flash_attn' for Flash Attention, None for auto-select (sdpa/eager).
         experts_impl: experts implementation. Options are 'grouped_mm', 'batched_mm', 'eager'. Defaults to None.
-            This feature requires "transformers>=5.0.0".
+            GLM-4.7-Flash on MUSA also supports 'musa_sorted', 'musa_mate' and 'musa_mate_backward'.
+            Requires "transformers>=5.0.0".
         rope_scaling: RoPE (Rotary Position Embedding) scaling configuration dictionary.
         max_model_len: Maximum sequence length the model can handle.
         auto_model_cls: Custom AutoModel class to use for loading (e.g., AutoModelForCausalLM).

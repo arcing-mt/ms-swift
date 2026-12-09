@@ -37,7 +37,8 @@ class ModelArguments:
             Note: Support for these implementations depends on the model's transformers implementation.
             If set to 'flash_attn' (for backward compatibility), 'flash_attention_2' will be used.
         experts_impl (Optional[str]): Expert implementation type, options are 'grouped_mm', 'batched_mm', 'eager'.
-            Defaults to None. This feature requires "transformers>=5.0.0".
+            GLM-4.7-Flash on MUSA also supports 'musa_sorted', 'musa_mate' and 'musa_mate_backward'.
+            Defaults to None. Requires "transformers>=5.0.0".
         new_special_tokens (List[str]): Additional special tokens to be added to the tokenizer. Can also be a path to
             a `.txt` file, where each line is a special token. Defaults to an empty list `[]`.
         num_labels (Optional[int]): The number of labels for classification tasks (when `--task_type` is 'seq_cls').

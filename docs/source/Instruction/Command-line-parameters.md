@@ -43,7 +43,7 @@
 - attn_impl: attention类型，可选项为'sdpa', 'eager', 'flash_attn', 'flash_attention_2', 'flash_attention_3', 'flash_attention_4'等。默认使用None，读取'config.json'。
   - 注意：这几种attention实现并不一定都支持，这取决于对应模型transformers实现的支持情况。
   - 若设置为'flash_attn'（兼容旧版本），则使用'flash_attention_2'。
-- 🔥experts_impl: 专家实现类型，可选项为'grouped_mm', 'batched_mm', 'eager'。默认为None。该特性需要"transformers>=5.0.0"。
+- 🔥experts_impl: 专家实现类型，可选项为'grouped_mm', 'batched_mm', 'eager'。GLM-4.7-Flash 在 MUSA 上还支持 'musa_sorted'、'musa_mate' 和 'musa_mate_backward'。默认为None。该特性需要"transformers>=5.0.0"。
 - new_special_tokens: 需要新增的特殊tokens。默认为`[]`。例子参考[这里](https://github.com/modelscope/ms-swift/tree/main/examples/train/new_special_tokens)。
   - 注意：你也可以传入以`.txt`结尾的文件路径，每行为一个special token。
 - num_labels: 分类模型（即`--task_type seq_cls`）需要指定该参数。代表标签数量，默认为None。
@@ -524,6 +524,7 @@ Vera使用`target_modules`、`target_regex`、`modules_to_save`三个参数，�
 - max_new_tokens: 覆盖生成参数。predict_with_generate=True时的最大生成token数量，默认64。
 - temperature: 覆盖生成参数。predict_with_generate=True时的temperature，默认0。
 - optimizer: 使用的optimizers插件（优先级高于`--optim`），默认为None。可选optimizers参考[这里](https://github.com/modelscope/ms-swift/blob/main/swift/optimizers/mapping.py)。
+  - MUSA 训练可通过 `--optimizer musa_fused_adamw` 选择 `torch_musa.optim.FusedAdamW`，沿用 Trainer 的权重衰减分组和 Adam 超参数。
 - loss_type: 自定义的loss_type名称。默认为None，使用模型自带损失函数。可选loss参考[这里](https://github.com/modelscope/ms-swift/blob/main/swift/loss/mapping.py)。
 - mrl_dims: Embedding训练的[Matryoshka表征学习（MRL）](https://arxiv.org/abs/2205.13147)维度配置，默认为None。格式为`Dict[int, float]`或Json字符串，key为截断的embedding维度，value为该维度对应的loss权重，例如`'{"32": 1.0, "64": 1.0, "128": 1.0}'`。开启后，trainer会对`last_hidden_state`分别截断到每个维度并做L2归一化，再调用`loss_type`对应的loss加权累加。仅在`task_type='embedding'`下生效。
   - 注意：可支持的最大embedding维度由模型`config.json`中的`hidden_size`决定，key大于`hidden_size`的KV对将被自动忽略。
@@ -847,6 +848,24 @@ App参数继承于[部署参数](#部署参数), [Web-UI参数](#web-ui参数)�
 除了以上参数外，有些模型还支持额外的具体模型参数。这些参数含义通常可以在对应模型官方repo或者其推理代码中找到相应含义。**ms-swift引入这些参数以确保训练的模型与官方推理代码效果对齐**。
 - 特定模型参数可以通过`--model_kwargs`或者环境变量进行设置，例如: `--model_kwargs '{"fps_max_frames": 12}'`或者`FPS_MAX_FRAMES=12`。
 - 注意：若你在训练时指定了特定模型参数，请在推理时也设置对应的参数，这可以提高训练效果。
+
+### glm4_moe_lite
+
+- `train_glm47_flash_zero3.sh` 通过 `MUSA_NATIVE_GLM_KERNELS=true` 为 BF16 训练启用 `torch_musa` 的 `torch.rms_norm`、MLA 模式的 `torch.rope` 和 `F.swish_glu`。SwiGLU 覆盖稠密层、共享专家和 MATE 路由专家。MoE top-4 合并和分发反向继续使用已有 Triton 实现。设置 `MUSA_NATIVE_GLM_KERNELS=false` 可恢复之前的脚本配置。
+- 其他训练入口可通过 `--model_kwargs '{"musa_native_glm_kernels": true}'` 启用相同原生算子。可分别用 `MUSA_RMS_NORM=false`、`MUSA_ROPE=false`、`MUSA_MLP_SWIGLU=false` 或 `MUSA_MOE_SWIGLU=false` 关闭对应算子。原生 MLA RoPE 用于默认未缩放的位置编码。
+- 关闭原生模式时，可单独启用 `musa_rms_norm` 或 `musa_rope` 使用保留 GLM 舍入顺序的 Triton RMSNorm 或交错式 RoPE。独立模型加载默认使用模型自带实现。
+- `--model_kwargs '{"musa_router": true}'` 在 MUSA 上为 `n_group=topk_group=1` 的路由器省去分组选取和掩码操作。专家选择仍使用模型原有的无排序 top-k。两个选项可以放在同一个 `--model_kwargs` 字典中。
+- 在 MUSA 上训练 GLM-4.7-Flash 时，可通过 `--experts_impl musa_sorted` 按专家对路由索引做稳定排序。各专家使用与 eager 相同的投影、激活、路由权重和累加顺序。
+- 安装 MATE 后，`--experts_impl musa_mate` 可在前反向投影中使用分组 GEMM；`musa_mate_backward` 仅在反向使用分组 GEMM，前向使用 eager 投影。两者都在 down_proj 后乘原始路由权重，按专家顺序累加。分组 GEMM 与 eager 投影可能产生数值差异。
+- 对这两种 MATE 专家实现，`--model_kwargs '{"musa_moe_combine": true}'` 可融合 top-4 专家输出的加权与求和。该算子用于 BF16 专家输出和 FP32 路由权重，在 down_proj 后乘权重，保留按专家编号逐次 BF16 舍入的顺序。
+- 在上述 top-4 合并已启用时，`musa_moe_combine_backward` 可将反向中的梯度收集、类型转换和两路乘法融合为一次 Triton 调用。路由权重梯度仍按原顺序使用 PyTorch 的 FP32 求和。`train_glm47_flash_zero3.sh` 默认开启，可用 `MUSA_MOE_COMBINE_BACKWARD=false` 单独关闭。
+- 关闭原生模式时，`musa_mlp_swiglu` 启用稠密层和共享专家的 Triton SwiGLU，直接读取独立的 gate 和 up 投影。
+- 关闭原生模式时，`musa_moe_swiglu` 启用路由专家的 Triton SwiGLU，保留原路径的 BF16 舍入，并写回合并的 gate/up 投影梯度。
+- `--model_kwargs '{"musa_moe_dispatch_backward": true}'` 可在这两种 MATE 专家实现的反向传播中，融合每个 token 的四路 BF16 输入梯度累加。算子按专家编号从大到小依次相加，每次加法保留原有的 BF16 舍入。
+- 使用 `musa_mate_backward` 时，可设置 `--model_kwargs '{"musa_moe_direct_output": true}'`，让各专家的前向矩阵乘法直接写入同一输出张量，省去拼接。`train_glm47_flash_zero3.sh` 默认开启此项，可设置 `MUSA_MOE_DIRECT_OUTPUT=false` 做对照。
+- 仓库中的 `train_glm47_flash_zero3.sh` 默认通过 `--attn_impl flash_attention_3` 使用 MATE 注意力前反向。注意力反向沿用 Transformers 默认的非确定性实现。如需确定性反向，可在启动前显式设置 `FLASH_ATTENTION_DETERMINISTIC=1`。优化器使用 `--optimizer musa_fused_adamw`，调用已安装的 `torch_musa.optim.FusedAdamW`。
+- 该脚本的 MoE 专家使用 `musa_mate_backward`，并启用 MUSA RoPE、top-4 输出合并和 top-4 分发反向。可分别设置 `MUSA_ROPE=false`、`MUSA_MOE_COMBINE=false` 或 `MUSA_MOE_DISPATCH_BACKWARD=false` 做单项对照。
+- 该脚本默认每卡 4 条，8 卡、梯度累积 1 次，每步共 32 条。交叉熵将已有的 BF16 logits 按 token 行展平，每 256 行转为 FP32 计算，反向时逐块重算。脚本默认设置 `PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True`。设置 `MUSA_CHUNKED_CE=false` 可使用 Transformers 原生损失函数；其他 GLM-4.7-Flash 启动命令可通过 `--model_kwargs '{"musa_chunked_ce": true}'` 启用分块交叉熵。
 
 ### deepseek_v4, deepseek_v4_flash, glm5_2, glm5_3, hy_v3_preview
 - 🔥REASONING_EFFORT: 思考强度，仅在开启思考时生效（`glm5_3`除外：它没有非思考模式，该参数始终生效）。取值范围因模型而异：`deepseek_v4`为'high'/'max'（默认'high'）；`deepseek_v4_flash`为'low'/'high'/'max'（默认'low'）；`glm5_2`为'high'/'max'（默认'max'）；`glm5_3`为'low'/'high'/'max'（默认'max'）；`hy_v3_preview`为'no_think'/'low'/'high'（默认'high'）。

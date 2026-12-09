@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# The 40 fixed 8202-token samples give one full global batch of 32 per epoch.
+# Use --max_steps 10 for the ten-step benchmark.
+# flash_attention_3 uses MATE for both attention passes on MUSA.
+# Use --experts_impl eager to compare against the original expert implementation.
+dataset="${DATASET:-$repo/data/random-8202-seed42.jsonl}"
+if (( $# )) && [[ $1 != --* ]]; then
+    dataset=$1
+    shift
+fi
+python=${SWIFT_PYTHON:-"$repo/../.venvs/ms-swift/bin/python"}
+model_dir="${MODEL_DIR:-$repo/../models/GLM-4.7-Flash}"
+export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
+export MUSA_VISIBLE_DEVICES=${MUSA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
+# Use torch_musa RMSNorm, MLA RoPE and SwiGLU; keep the existing top-4 fusion.
+export MUSA_NATIVE_GLM_KERNELS=${MUSA_NATIVE_GLM_KERNELS:-true}
+export MUSA_ROPE=${MUSA_ROPE:-true}
+export MUSA_MOE_COMBINE=${MUSA_MOE_COMBINE:-true}
+export MUSA_MOE_COMBINE_BACKWARD=${MUSA_MOE_COMBINE_BACKWARD:-true}
+export MUSA_MOE_SWIGLU=${MUSA_MOE_SWIGLU:-true}
+export MUSA_MOE_DISPATCH_BACKWARD=${MUSA_MOE_DISPATCH_BACKWARD:-true}
+export MUSA_MOE_DIRECT_OUTPUT=${MUSA_MOE_DIRECT_OUTPUT:-true}
+export MUSA_CHUNKED_CE=${MUSA_CHUNKED_CE:-true}
+export PYTORCH_MUSA_ALLOC_CONF=${PYTORCH_MUSA_ALLOC_CONF:-expandable_segments:True}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
+export TOKENIZERS_PARALLELISM=false
+
+exec "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=8 \
+    --module swift.cli.sft \
+    --model "$model_dir" \
+    --dataset "$dataset" \
+    --tuner_type full --deepspeed zero3 --ddp_backend mccl \
+    --torch_dtype bfloat16 --bf16 true --optimizer musa_fused_adamw \
+    --attn_impl flash_attention_3 --experts_impl musa_mate_backward --gradient_checkpointing true \
+    --max_length 8202 --per_device_train_batch_size 4 --gradient_accumulation_steps 1 \
+    --num_train_epochs 1 --learning_rate 1e-5 \
+    --strict true --split_dataset_ratio 0 --logging_steps 1 --save_strategy no \
+    --dataloader_num_workers 0 --dataloader_drop_last true --report_to none \
+    --output_dir "${OUTPUT_DIR:-$repo/output/glm47-flash-full-zero3}" "$@"

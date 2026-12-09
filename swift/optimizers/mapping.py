@@ -4,6 +4,7 @@ from .lorap import LorapOptimizerCallback
 from .multimodal import MultimodalOptimizerCallback
 from .muon import MuonOptimizerCallback
 from .muonclip import MuonClipOptimizerCallback
+from .musa import MusaFusedAdamWCallback
 
 # Add your own optimizers here, use --optimizer xxx to train
 optimizers_map = {
@@ -13,4 +14,5 @@ optimizers_map = {
     'muon': MuonOptimizerCallback,
     'muonclip': MuonClipOptimizerCallback,
     'multimodal': MultimodalOptimizerCallback,
+    'musa_fused_adamw': MusaFusedAdamWCallback,
 }

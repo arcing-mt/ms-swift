@@ -9,11 +9,12 @@ from transformers.models.auto.tokenization_auto import get_tokenizer_config
 from typing import Any, Dict, Type
 
 from swift.template import TemplateType
-from swift.utils import Processor, get_device_count, get_dist_setting, get_logger, safe_snapshot_download
+from swift.utils import Processor, get_device_count, get_dist_setting, get_env_args, get_logger, safe_snapshot_download
 from ..constant import LLMModelType, MLLMModelType
 from ..model_arch import ModelArch
 from ..model_meta import Model, ModelGroup, ModelMeta
-from ..patcher import patch_get_input_embeddings, patch_output_to_input_device
+from ..patcher import (get_original_forward, patch_get_input_embeddings, patch_module_forward,
+                       patch_output_to_input_device)
 from ..register import ModelLoader, register_model
 
 logger = get_logger()
@@ -424,6 +425,173 @@ register_model(
         architectures=['Glm4MoeForCausalLM'],
     ))
 
+
+def _glm4_musa_rms_norm(self, hidden_states):
+    if (hidden_states.device.type == 'musa' and hidden_states.dtype == self.weight.dtype == torch.bfloat16
+            and self.weight.is_contiguous() and 0 < hidden_states.numel() < 2**31):
+        # The KV projection supplies a slice of a wider [batch, tokens, channels] tensor.
+        packed_rows = (
+            hidden_states.ndim == 3 and hidden_states.stride(2) == 1
+            and hidden_states.stride(1) >= hidden_states.size(2)
+            and hidden_states.stride(0) == hidden_states.size(1) * hidden_states.stride(1))
+        if hidden_states.is_contiguous() or packed_rows:
+            from .glm_musa_rms_norm import glm_bf16_rms_norm
+            return glm_bf16_rms_norm(hidden_states, self.weight, self.variance_epsilon)
+    return type(self).forward(self, hidden_states)
+
+
+def _glm4_musa_sorted_experts(self, hidden_states, top_k_index, top_k_weights):
+    if self.config.model_type != 'glm4_moe_lite':
+        raise ValueError('musa_sorted experts require glm4_moe_lite.')
+    output = torch.zeros_like(hidden_states)
+    if top_k_index.numel() == 0:
+        return output
+    # GLM eager uses torch.where on [slot, token] per expert. Keep the same GEMM row and addition order.
+    num_tokens = hidden_states.shape[0]
+    experts, order = top_k_index.T.reshape(-1).sort(stable=True)
+    boundaries = torch.arange(self.num_experts + 1, device=experts.device, dtype=experts.dtype)
+    sizes = torch.searchsorted(experts, boundaries).diff().tolist()
+    token_groups = (order % num_tokens).split(sizes)
+    slot_groups = (order // num_tokens).split(sizes)
+
+    # Unbind lets autograd assemble each packed weight gradient once for all experts.
+    gate_up_weights = self.gate_up_proj.unbind()
+    down_weights = self.down_proj.unbind()
+    for tokens, slots, gate_up, down in zip(token_groups, slot_groups, gate_up_weights, down_weights):
+        if tokens.numel() == 0:
+            continue
+        gate, up = torch.nn.functional.linear(hidden_states[tokens], gate_up).chunk(2, dim=-1)
+        values = torch.nn.functional.linear(self.act_fn(gate) * up, down)
+        weighted = values * top_k_weights[tokens, slots, None]
+        output.index_add_(0, tokens, weighted.to(hidden_states.dtype))
+    return output
+
+
+def _glm4_musa_mlp(self, x):
+    gate, up = self.gate_proj(x), self.up_proj(x)
+    if (gate.device.type == 'musa' and gate.dtype == up.dtype == torch.bfloat16 and gate.is_contiguous()
+            and up.is_contiguous() and gate.numel()):
+        from .glm_musa_swiglu import SplitSwiGLU
+        width = gate.size(-1)
+        activated = SplitSwiGLU.apply(gate.view(-1, width), up.view(-1, width)).view_as(gate)
+    else:
+        activated = self.act_fn(gate) * up
+    return self.down_proj(activated)
+
+
+def _glm4_musa_router(self, hidden_states):
+    if hidden_states.device.type != 'musa' or self.num_group != 1 or self.topk_group != 1:
+        return type(self).forward(self, hidden_states)
+    logits = torch.nn.functional.linear(hidden_states.view(-1, self.hidden_dim).float(), self.weight.float())
+    scores = logits.sigmoid()
+    # With one group every expert is eligible. Keep the same topk call, including its tie ordering.
+    indices = torch.topk(scores + self.e_score_correction_bias, k=self.top_k, dim=-1, sorted=False).indices
+    weights = scores.gather(1, indices)
+    if self.norm_topk_prob:
+        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
+    return logits, weights * self.routed_scaling_factor, indices
+
+
+def _patch_glm4_musa_rope(module, native=False):
+    from functools import update_wrapper
+    from types import FunctionType
+
+    # As in ling3_compat, replace a free function only in this instance's forward.
+    forward = get_original_forward(module)
+    raw = getattr(forward, '__func__', forward)
+    if (getattr(module, '_patched', False) or not isinstance(raw, FunctionType)
+            or 'apply_rotary_pos_emb_interleave' not in raw.__code__.co_names):
+        return False
+    if native:
+        # The native phase representation assumes unit-magnitude cos/sin tables.
+        if (getattr(module.config, 'rope_parameters', None) or {}).get('rope_type') != 'default':
+            return False
+        from .glm_musa_native import native_interleaved_rope as glm_interleaved_rope
+    else:
+        from .glm_musa_rope import glm_interleaved_rope
+    local = FunctionType(raw.__code__, dict(raw.__globals__, apply_rotary_pos_emb_interleave=glm_interleaved_rope),
+                         raw.__name__, raw.__defaults__, raw.__closure__)
+    local.__kwdefaults__ = raw.__kwdefaults__
+    patch_module_forward(module, update_wrapper(local, raw))
+    return True
+
+
+class Glm4MoeLiteLoader(ModelLoader):
+
+    def get_model(self, model_dir: str, *args, **kwargs) -> PreTrainedModel:
+        if self.experts_impl == 'musa_sorted':
+            from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
+            ALL_EXPERTS_FUNCTIONS.register('musa_sorted', _glm4_musa_sorted_experts)
+        elif self.experts_impl in ('musa_mate', 'musa_mate_backward'):
+            from functools import partial
+            from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
+
+            from .glm_musa_moe import glm_mate_experts
+            native_forward = self.experts_impl == 'musa_mate_backward'
+            ALL_EXPERTS_FUNCTIONS.register(self.experts_impl, partial(glm_mate_experts, native_forward=native_forward))
+        model = super().get_model(model_dir, *args, **kwargs)
+        native = get_env_args('musa_native_glm_kernels', bool, False)
+        if get_env_args('musa_chunked_ce', bool, False):
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
+
+            from .glm_musa_cross_entropy import glm_chunked_causal_lm_loss
+            if isinstance(model, Glm4MoeLiteForCausalLM):
+                model.loss_function = glm_chunked_causal_lm_loss
+                logger.info('Enabled MUSA FP32 cross-entropy in chunks of 256 logit rows.')
+        if self.experts_impl in ('musa_mate', 'musa_mate_backward'):
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteExperts
+            expert_options = {
+                'musa_moe_combine': 'top-4 output combination',
+                'musa_moe_combine_backward': 'top-4 output combination backward',
+                'musa_moe_swiglu': 'packed expert SwiGLU',
+                'musa_moe_dispatch_backward': 'top-4 dispatch backward',
+            }
+            if self.experts_impl == 'musa_mate_backward':
+                expert_options['musa_moe_direct_output'] = 'direct expert projection output'
+            for option, label in expert_options.items():
+                if get_env_args(option, bool, native and option == 'musa_moe_swiglu'):
+                    experts = [m for m in model.modules() if isinstance(m, Glm4MoeLiteExperts)]
+                    for module in experts:
+                        setattr(module, f'_{option}', True)
+                        if native and option == 'musa_moe_swiglu':
+                            module._musa_native_swiglu = True
+                    if native and option == 'musa_moe_swiglu':
+                        label = 'torch_musa F.swish_glu for routed experts'
+                    logger.info(f'Enabled MUSA {label} for {len(experts)} GLM-4 MoE Lite modules.')
+        if get_env_args('musa_mlp_swiglu', bool, native):
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteMLP
+            mlps = [m for m in model.modules() if isinstance(m, Glm4MoeLiteMLP) and m.config.hidden_act == 'silu']
+            from .glm_musa_native import native_mlp
+            for module in mlps:
+                patch_module_forward(module, native_mlp if native else _glm4_musa_mlp)
+            impl = 'torch_musa F.swish_glu' if native else 'Triton SwiGLU'
+            logger.info(f'Enabled {impl} for {len(mlps)} dense/shared GLM-4 MoE Lite MLPs.')
+        if get_env_args('musa_rms_norm', bool, native):
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteRMSNorm
+            norms = [module for module in model.modules() if isinstance(module, Glm4MoeLiteRMSNorm)]
+            from .glm_musa_native import native_rms_norm
+            for module in norms:
+                patch_module_forward(module, native_rms_norm if native else _glm4_musa_rms_norm)
+            impl = 'torch_musa torch.rms_norm' if native else 'Triton RMSNorm'
+            logger.info(f'Enabled {impl} for {len(norms)} GLM-4 MoE Lite modules.')
+        if get_env_args('musa_router', bool, False):
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteTopkRouter
+            routers = [
+                m for m in model.modules() if isinstance(m, Glm4MoeLiteTopkRouter) and m.num_group == m.topk_group == 1
+            ]
+            for module in routers:
+                patch_module_forward(module, _glm4_musa_router)
+            logger.info(f'Enabled MUSA single-group routing for {len(routers)} GLM-4 MoE Lite modules.')
+        if get_env_args('musa_rope', bool, native):
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteAttention
+            count = sum(
+                _patch_glm4_musa_rope(m, native=native) for m in model.modules()
+                if isinstance(m, Glm4MoeLiteAttention) and getattr(m.config, 'rope_interleave', False))
+            impl = 'torch_musa torch.rope (MLA)' if native else 'Triton interleaved RoPE'
+            logger.info(f'Enabled {impl} for {count} GLM-4 MoE Lite modules.')
+        return model
+
+
 register_model(
     ModelMeta(
         LLMModelType.glm4_moe_lite,
@@ -432,6 +600,7 @@ register_model(
                 Model('ZhipuAI/GLM-4.7-Flash', 'zai-org/GLM-4.7-Flash'),
             ], TemplateType.glm4_7),
         ],
+        Glm4MoeLiteLoader,
         requires=['transformers>=5.0.0.dev'],
         architectures=['Glm4MoeLiteForCausalLM'],
     ))
