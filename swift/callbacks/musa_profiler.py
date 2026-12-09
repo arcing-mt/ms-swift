@@ -85,9 +85,9 @@ class MusaProfilerCallback(TrainerCallback):
         self._sync()
         self.profiler = profile(
             activities=[ProfilerActivity.CPU, _musa_activity()],
-            record_shapes=False,
+            record_shapes=_enabled(os.environ.get('MUSA_PROFILE_RECORD_SHAPES', '0')),
             profile_memory=False,
-            with_stack=False,
+            with_stack=_enabled(os.environ.get('MUSA_PROFILE_WITH_STACK', '0')),
             with_modules=False,
         )
         self.profiler.start()
@@ -119,6 +119,8 @@ class MusaProfilerCallback(TrainerCallback):
             'start_step': self.start_step,
             'end_step': self.end_step,
             'completed_step': completed_step,
+            'record_shapes': profiler.record_shapes,
+            'with_stack': profiler.with_stack,
             'trace_path': str(self.trace_path) if error is None else None,
             'trace_error': error,
         }
