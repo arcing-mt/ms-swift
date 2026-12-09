@@ -4,6 +4,9 @@ set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The 40 fixed 8202-token samples give one full global batch of 32 per epoch.
 # Use --max_steps 10 for the ten-step benchmark.
+# Set MUSA_PROFILE=1 to export a CPU+MUSA Chrome trace for the inclusive
+# MUSA_PROFILE_START_STEP..MUSA_PROFILE_END_STEP range. The defaults are 1..1
+# on rank 0, and MUSA_PROFILE_DIR defaults to output_dir/profiler.
 # flash_attention_3 uses MATE for both attention passes on MUSA.
 # Use --experts_impl eager to compare against the original expert implementation.
 dataset="${DATASET:-$repo/data/random-8202-seed42.jsonl}"
@@ -13,8 +16,14 @@ if (( $# )) && [[ $1 != --* ]]; then
 fi
 python=${SWIFT_PYTHON:-"$repo/../.venvs/ms-swift/bin/python"}
 model_dir="${MODEL_DIR:-$repo/../models/GLM-4.7-Flash}"
+output_dir="${OUTPUT_DIR:-$repo/output/glm47-flash-full-zero3}"
 export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 export MUSA_VISIBLE_DEVICES=${MUSA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
+export MUSA_PROFILE=${MUSA_PROFILE:-0}
+export MUSA_PROFILE_START_STEP=${MUSA_PROFILE_START_STEP:-1}
+export MUSA_PROFILE_END_STEP=${MUSA_PROFILE_END_STEP:-1}
+export MUSA_PROFILE_RANK=${MUSA_PROFILE_RANK:-0}
+export MUSA_PROFILE_DIR=${MUSA_PROFILE_DIR:-$output_dir/profiler}
 # Use torch_musa RMSNorm, MLA RoPE and SwiGLU; keep the existing top-4 fusion.
 export MUSA_NATIVE_GLM_KERNELS=${MUSA_NATIVE_GLM_KERNELS:-true}
 export MUSA_ROPE=${MUSA_ROPE:-true}
@@ -35,8 +44,9 @@ exec "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node
     --tuner_type full --deepspeed zero3 --ddp_backend mccl \
     --torch_dtype bfloat16 --bf16 true --optimizer musa_fused_adamw \
     --attn_impl flash_attention_3 --experts_impl musa_mate_backward --gradient_checkpointing true \
+    --callbacks musa_profiler \
     --max_length 8202 --per_device_train_batch_size 4 --gradient_accumulation_steps 1 \
     --num_train_epochs 1 --learning_rate 1e-5 \
     --strict true --split_dataset_ratio 0 --logging_steps 1 --save_strategy no \
     --dataloader_num_workers 0 --dataloader_drop_last true --report_to none \
-    --output_dir "${OUTPUT_DIR:-$repo/output/glm47-flash-full-zero3}" "$@"
+    --output_dir "$output_dir" "$@"

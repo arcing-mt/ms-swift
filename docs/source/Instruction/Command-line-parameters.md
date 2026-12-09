@@ -866,6 +866,7 @@ App参数继承于[部署参数](#部署参数), [Web-UI参数](#web-ui参数)�
 - 仓库中的 `train_glm47_flash_zero3.sh` 默认通过 `--attn_impl flash_attention_3` 使用 MATE 注意力前反向。注意力反向沿用 Transformers 默认的非确定性实现。如需确定性反向，可在启动前显式设置 `FLASH_ATTENTION_DETERMINISTIC=1`。优化器使用 `--optimizer musa_fused_adamw`，调用已安装的 `torch_musa.optim.FusedAdamW`。
 - 该脚本的 MoE 专家使用 `musa_mate_backward`，并启用 MUSA RoPE、top-4 输出合并和 top-4 分发反向。可分别设置 `MUSA_ROPE=false`、`MUSA_MOE_COMBINE=false` 或 `MUSA_MOE_DISPATCH_BACKWARD=false` 做单项对照。
 - 该脚本默认每卡 4 条，8 卡、梯度累积 1 次，每步共 32 条。交叉熵将已有的 BF16 logits 按 token 行展平，每 256 行转为 FP32 计算，反向时逐块重算。脚本默认设置 `PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True`。设置 `MUSA_CHUNKED_CE=false` 可使用 Transformers 原生损失函数；其他 GLM-4.7-Flash 启动命令可通过 `--model_kwargs '{"musa_chunked_ce": true}'` 启用分块交叉熵。
+- 启动脚本支持按更新步采集 rank 0 的 CPU+MUSA Chrome trace。设置 `MUSA_PROFILE=1` 后，`MUSA_PROFILE_START_STEP` 和 `MUSA_PROFILE_END_STEP` 默认都是 1，范围包含首尾两步；可用 `MUSA_PROFILE_DIR=PATH` 指定输出目录，也可以设置 `MUSA_PROFILE_RANK` 采集其他 rank。输出包括 `trace-rankR-stepsN-M.json` 和对应的元数据 JSON。默认不启用 profiler。
 
 ### deepseek_v4, deepseek_v4_flash, glm5_2, glm5_3, hy_v3_preview
 - 🔥REASONING_EFFORT: 思考强度，仅在开启思考时生效（`glm5_3`除外：它没有非思考模式，该参数始终生效）。取值范围因模型而异：`deepseek_v4`为'high'/'max'（默认'high'）；`deepseek_v4_flash`为'low'/'high'/'max'（默认'low'）；`glm5_2`为'high'/'max'（默认'max'）；`glm5_3`为'low'/'high'/'max'（默认'max'）；`hy_v3_preview`为'no_think'/'low'/'high'（默认'high'）。
