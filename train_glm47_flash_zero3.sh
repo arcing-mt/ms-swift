@@ -9,6 +9,8 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # on rank 0, and MUSA_PROFILE_DIR defaults to output_dir/profiler.
 # Set MUSA_PROFILE_RECORD_SHAPES=1 for input shapes and MUSA_PROFILE_WITH_STACK=1 for call stacks.
 # flash_attention_3 uses MATE for both attention passes on MUSA.
+# musa_mate uses MATE grouped GEMMs for both expert passes.
+# --tf32 true enables TF32 for muDNN and MUSA matmul in each training process.
 # Use --experts_impl eager to compare against the original expert implementation.
 dataset="${DATASET:-$repo/data/random-8202-seed42.jsonl}"
 if (( $# )) && [[ $1 != --* ]]; then
@@ -40,14 +42,20 @@ export PYTORCH_MUSA_ALLOC_CONF=${PYTORCH_MUSA_ALLOC_CONF:-expandable_segments:Tr
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 export TOKENIZERS_PARALLELISM=false
 
+# Set MUSA_CE_ALLGATHER=0 to use the regular MCCL communicator.
+callbacks=(musa_profiler)
+if [[ ${MUSA_CE_ALLGATHER:-1} == 1 ]]; then
+    callbacks+=(musa_ce_allgather)
+fi
+
 exec "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=8 \
     --module swift.cli.sft \
     --model "$model_dir" \
     --dataset "$dataset" \
     --tuner_type full --deepspeed zero3 --ddp_backend mccl \
-    --torch_dtype bfloat16 --bf16 true --optimizer musa_fused_adamw \
-    --attn_impl flash_attention_3 --experts_impl musa_mate_backward --gradient_checkpointing true \
-    --callbacks musa_profiler \
+    --torch_dtype bfloat16 --bf16 true --tf32 true --optimizer musa_fused_adamw \
+    --attn_impl flash_attention_3 --experts_impl musa_mate --gradient_checkpointing true \
+    --callbacks "${callbacks[@]}" \
     --max_length 8202 --per_device_train_batch_size 4 --gradient_accumulation_steps 1 \
     --num_train_epochs 1 --learning_rate 1e-5 \
     --strict true --split_dataset_ratio 0 --logging_steps 1 --save_strategy no \

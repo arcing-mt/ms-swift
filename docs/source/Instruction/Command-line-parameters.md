@@ -851,7 +851,7 @@ App参数继承于[部署参数](#部署参数), [Web-UI参数](#web-ui参数)�
 
 ### glm4_moe_lite
 
-- `train_glm47_flash_zero3.sh` 通过 `MUSA_NATIVE_GLM_KERNELS=true` 为 BF16 训练启用 `torch_musa` 的 `torch.rms_norm`、MLA 模式的 `torch.rope` 和 `F.swish_glu`。SwiGLU 覆盖稠密层、共享专家和 MATE 路由专家。MoE top-4 合并和分发反向继续使用已有 Triton 实现。设置 `MUSA_NATIVE_GLM_KERNELS=false` 可恢复之前的脚本配置。
+- `train_glm47_flash_zero3.sh` 通过 `MUSA_NATIVE_GLM_KERNELS=true` 为 BF16 训练启用 `torch_musa` 的 `torch.rms_norm`、MLA 模式的 `torch.rope` 和 `F.swish_glu`。SwiGLU 覆盖稠密层、共享专家和 MATE 路由专家。MoE top-4 合并和分发反向继续使用已有 Triton 实现。设置 `MUSA_NATIVE_GLM_KERNELS=false` 可关闭这一组原生算子。
 - 其他训练入口可通过 `--model_kwargs '{"musa_native_glm_kernels": true}'` 启用相同原生算子。可分别用 `MUSA_RMS_NORM=false`、`MUSA_ROPE=false`、`MUSA_MLP_SWIGLU=false` 或 `MUSA_MOE_SWIGLU=false` 关闭对应算子。原生 MLA RoPE 用于默认未缩放的位置编码。
 - 关闭原生模式时，可单独启用 `musa_rms_norm` 或 `musa_rope` 使用保留 GLM 舍入顺序的 Triton RMSNorm 或交错式 RoPE。独立模型加载默认使用模型自带实现。
 - `--model_kwargs '{"musa_router": true}'` 在 MUSA 上为 `n_group=topk_group=1` 的路由器省去分组选取和掩码操作。专家选择仍使用模型原有的无排序 top-k。两个选项可以放在同一个 `--model_kwargs` 字典中。
@@ -864,7 +864,9 @@ App参数继承于[部署参数](#部署参数), [Web-UI参数](#web-ui参数)�
 - `--model_kwargs '{"musa_moe_dispatch_backward": true}'` 可在这两种 MATE 专家实现的反向传播中，融合每个 token 的四路 BF16 输入梯度累加。算子按专家编号从大到小依次相加，每次加法保留原有的 BF16 舍入。
 - 使用 `musa_mate_backward` 时，可设置 `--model_kwargs '{"musa_moe_direct_output": true}'`，让各专家的前向矩阵乘法直接写入同一输出张量，省去拼接。`train_glm47_flash_zero3.sh` 默认开启此项，可设置 `MUSA_MOE_DIRECT_OUTPUT=false` 做对照。
 - 仓库中的 `train_glm47_flash_zero3.sh` 默认通过 `--attn_impl flash_attention_3` 使用 MATE 注意力前反向。注意力反向沿用 Transformers 默认的非确定性实现。如需确定性反向，可在启动前显式设置 `FLASH_ATTENTION_DETERMINISTIC=1`。优化器使用 `--optimizer musa_fused_adamw`，调用已安装的 `torch_musa.optim.FusedAdamW`。
-- 该脚本的 MoE 专家使用 `musa_mate_backward`，并启用 MUSA RoPE、top-4 输出合并和 top-4 分发反向。可分别设置 `MUSA_ROPE=false`、`MUSA_MOE_COMBINE=false` 或 `MUSA_MOE_DISPATCH_BACKWARD=false` 做单项对照。
+- 启动脚本默认传入 `--tf32 true`，在每个训练进程中全局启用 `torch.backends.mudnn.allow_tf32` 和 `torch.backends.musa.matmul.allow_tf32`。可在启动命令末尾传入 `--tf32 false` 关闭。
+- 该脚本默认启用 `musa_ce_allgather` 回调，在单机 ZeRO-3 训练中从第一个优化步开始，所有大小的参数分片均通过 MCCL copy engine 做 AllGather。需要提供 ACE communicator 和对称内存注册接口的 MCCL。设置 `MUSA_CE_ALLGATHER=0` 可使用普通 MCCL AllGather。
+- 该脚本的 MoE 专家默认使用 `musa_mate`，可通过 `--experts_impl musa_mate_backward` 恢复逐专家前向。脚本同时启用 MUSA RoPE、top-4 输出合并和 top-4 分发反向。可分别设置 `MUSA_ROPE=false`、`MUSA_MOE_COMBINE=false` 或 `MUSA_MOE_DISPATCH_BACKWARD=false` 做单项对照。
 - 该脚本默认每卡 4 条，8 卡、梯度累积 1 次，每步共 32 条。交叉熵将已有的 BF16 logits 按 token 行展平，每 256 行转为 FP32 计算，反向时逐块重算。脚本默认设置 `PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True`。设置 `MUSA_CHUNKED_CE=false` 可使用 Transformers 原生损失函数；其他 GLM-4.7-Flash 启动命令可通过 `--model_kwargs '{"musa_chunked_ce": true}'` 启用分块交叉熵。
 - 启动脚本支持按更新步采集 rank 0 的 CPU+MUSA Chrome trace。设置 `MUSA_PROFILE=1` 后，`MUSA_PROFILE_START_STEP` 和 `MUSA_PROFILE_END_STEP` 默认都是 1，范围包含首尾两步；可用 `MUSA_PROFILE_DIR=PATH` 指定输出目录，也可以设置 `MUSA_PROFILE_RANK` 采集其他 rank。输出包括 `trace-rankR-stepsN-M.json` 和对应的元数据 JSON。默认不启用 profiler。
 - `MUSA_PROFILE_RECORD_SHAPES=1` 记录算子输入形状，`MUSA_PROFILE_WITH_STACK=1` 记录调用栈。两项默认均为 `0`，可在启用 profiler 时独立设置。
