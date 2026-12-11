@@ -46,9 +46,6 @@ def make_backward():
     o_stride_b = T.dynamic('o_stride_b')
     o_stride_s = T.dynamic('o_stride_s')
     o_stride_h = T.dynamic('o_stride_h')
-    do_stride_b = T.dynamic('do_stride_b')
-    do_stride_s = T.dynamic('do_stride_s')
-    do_stride_h = T.dynamic('do_stride_h')
     dk_stride_b = T.dynamic('dk_stride_b')
     dk_stride_s = T.dynamic('dk_stride_s')
     dk_stride_h = T.dynamic('dk_stride_h')
@@ -69,12 +66,10 @@ def make_backward():
     k_strides = ((k_stride_b, k_stride_s, k_stride_h, 1))
     v_strides = ((v_stride_b, v_stride_s, v_stride_h, 1))
     o_strides = ((o_stride_b, o_stride_s, o_stride_h, 1))
-    do_strides = ((do_stride_b, do_stride_s, do_stride_h, 1))
     q_type = T.StridedTensor(q_shape, q_strides, dtype)
     k_type = T.StridedTensor(k_shape, k_strides, dtype)
     v_type = T.StridedTensor(v_shape, v_strides, dtype)
     o_type = T.StridedTensor(o_shape, o_strides, dtype)
-    do_type = T.StridedTensor(o_shape, do_strides, dtype)
     dk_strides = ((dk_stride_b, dk_stride_s, dk_stride_h, 1))
     dv_strides = ((dv_stride_b, dv_stride_s, dv_stride_h, 1))
     dk_type = T.StridedTensor(dk_shape, dk_strides, kv_grad_dtype)
@@ -92,6 +87,10 @@ def make_backward():
             head,
             dim_start:dim_start + dim // 2,
         ]
+
+    def do_block(tensor, q_start, begin_seq, head, dim_start):
+        q = q_start - begin_seq
+        return tensor[head, q // 128, dim_start // 128, q % 128:q % 128 + block_M, 0:128]
 
     def kv_block(tensor, batch_idx, kv_start, begin_seq, head, dim_start):
 
@@ -173,7 +172,7 @@ def make_backward():
             dQ_accum: T.Tensor([batch, heads_q, max_seq_q, dim], accum_dtype),  # type: ignore
             dK: dk_type,  # type: ignore
             dV: dv_type,  # type: ignore
-            dO: do_type,  # type: ignore
+            dO: T.Tensor([heads_q, 65, 2, 128, 128], dtype),  # type: ignore
             cu_seq_q: T.Tensor([batch + 1], T.int32),  # type: ignore
             cu_seq_kv: T.Tensor([batch + 1], T.int32),  # type: ignore
             seqused_q: T.Tensor([batch], T.int32),  # type: ignore
@@ -210,8 +209,6 @@ def make_backward():
             T.assume(v_stride_h % 8 == 0)
             T.assume(o_stride_s % 8 == 0)
             T.assume(o_stride_h % 8 == 0)
-            T.assume(do_stride_s % 8 == 0)
-            T.assume(do_stride_h % 8 == 0)
             T.assume(dk_stride_s % 8 == 0)
             T.assume(dk_stride_h % 8 == 0)
             T.assume(dv_stride_s % 8 == 0)
@@ -221,7 +218,6 @@ def make_backward():
             T.assume(k_stride_b % 8 == 0)
             T.assume(v_stride_b % 8 == 0)
             T.assume(o_stride_b % 8 == 0)
-            T.assume(do_stride_b % 8 == 0)
             T.assume(dk_stride_b % 8 == 0)
             T.assume(dv_stride_b % 8 == 0)
             begin_seq_q = T.alloc_var(T.int32)
@@ -438,7 +434,7 @@ def make_backward():
                         )
                         _annotate_sqmma(dOa_shared_0, k_major=True)
                         T.tma_copy(
-                            q_block(dO, bz, q_start, begin_seq_q, by, 0),
+                            do_block(dO, q_start, begin_seq_q, by, 0),
                             dOa_shared_0,
                             barrier=bar_doa0_ready[stage_producer],
                         )
@@ -449,7 +445,7 @@ def make_backward():
                         )
                         _annotate_sqmma(dOa_shared_1, k_major=True)
                         T.tma_copy(
-                            q_block(dO, bz, q_start, begin_seq_q, by, dim // 2),
+                            do_block(dO, q_start, begin_seq_q, by, dim // 2),
                             dOa_shared_1,
                             barrier=bar_doa0_ready[stage_producer],
                         )
@@ -461,7 +457,7 @@ def make_backward():
                         )
                         _annotate_sqmma(dOb_shared_0, k_major=False, continuity=dim // 4)
                         T.tma_copy(
-                            q_block(dO, bz, q_start, begin_seq_q, by, 0),
+                            do_block(dO, q_start, begin_seq_q, by, 0),
                             dOb_shared_0,
                             barrier=bar_dob0_ready[stage_producer],
                         )
@@ -472,7 +468,7 @@ def make_backward():
                         )
                         _annotate_sqmma(dOb_shared_1, k_major=False, continuity=dim // 4)
                         T.tma_copy(
-                            q_block(dO, bz, q_start, begin_seq_q, by, dim // 2),
+                            do_block(dO, q_start, begin_seq_q, by, dim // 2),
                             dOb_shared_1,
                             barrier=bar_dob0_ready[stage_producer],
                         )
@@ -583,21 +579,13 @@ def make_backward():
                         T.wait_wgmma(0)
                         T.barrier_arrive(bar_ds_free[stage_consumer1])
                         local_q_start = q_start - begin_seq_q
-                        for i, j in T.Parallel(block_M, dim // 2):
-                            T.atomic_add(
-                                dQ_accum[bz, by, local_q_start + i, j],
-                                dq_accum[i, j],
-                            )
-                        for i, j in T.Parallel(block_M, dim // 2):
-                            T.atomic_add(
-                                dQ_accum[
-                                    bz,
-                                    by,
-                                    local_q_start + i,
-                                    dim // 2 + j,
-                                ],
-                                dq_odd[i, j],
-                            )
+                        # Visit the eight column groups in 0, 4, 1, 5, 2, 6, 3, 7 order for FP32 atomics.
+                        for i, t in T.Parallel(block_M, dim // 2):
+                            j = (t // 64) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 4) * 8 + t % 8
+                            T.atomic_add(dQ_accum[bz, by, local_q_start + i, j], dq_accum[i, j])
+                        for i, t in T.Parallel(block_M, dim // 2):
+                            j = (t // 64) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 4) * 8 + t % 8
+                            T.atomic_add(dQ_accum[bz, by, local_q_start + i, dim // 2 + j], dq_odd[i, j])
                         phase_consumer1 = phase_consumer1 ^ stage_consumer1
                         stage_consumer1 = stage_consumer1 ^ 1
                     T.copy(dv_accum_0, dv_cast)
@@ -1377,7 +1365,7 @@ def make_prepare():
             dO: do_type,  # type: ignore
             cu_seq_q: T.Tensor([batch + 1], T.int32),  # type: ignore
             seqused_q: T.Tensor([batch], T.int32),  # type: ignore
-            packed_dO: T.Tensor([batch, heads, seqlen_q, dim], dtype),
+            packed_dO: T.Tensor([heads, 65, 2, 128, 128], dtype),
             InputLse: T.Tensor([batch, heads, seqlen_q], 'float'),
             Stats: T.Tensor([batch, heads, seqlen_q, 2], 'float'),
             max_seq_q_arg: T.int32,  # type: ignore
@@ -1416,7 +1404,8 @@ def make_prepare():
                 for d_local in T.Parallel(values_per_lane):
                     output_local[d_local] = q_elem(Output, q_idx, by, d_start + d_local)
                     do_local[d_local] = q_elem(dO, q_idx, by, d_start + d_local)
-                    packed_dO[q_idx // seqlen_q, by, q_idx % seqlen_q, d_start + d_local] = do_local[d_local]
+                    col = d_start + d_local
+                    packed_dO[by, q_idx // 128, col // 128, q_idx % 128, col % 128] = do_local[d_local]
                 for d_local in range(values_per_lane):
                     delta_local[0] += T.cast(output_local[d_local], 'float32') * T.cast(do_local[d_local], 'float32')
             delta_local[0] += T.shfl_xor(delta_local[0], 16)
