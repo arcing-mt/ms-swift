@@ -71,8 +71,8 @@ def register_glm_mate_backward():
         p = call.arguments
         if not _supported(p):
             return original(*args, **kwargs)
-        logger.info_once(
-            f'Using GLM-4.7 S8202 MATE backward (tiled dO, reordered dQ) with microbatch {p["q"].size(0)}.')
+        logger.info_once('Using GLM-4.7 S8202 MATE backward (tiled dO, reordered dQ, early dK/dV/dP buffer release) '
+                         f'with microbatch {p["q"].size(0)}.')
         return _dense_backward(*(p[key] for key in ('q', 'k', 'v', 'out', 'dout', 'softmax_lse')))
 
     dispatch._swift_glm47_backward = True

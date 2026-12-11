@@ -36,6 +36,26 @@ class TestGlmRMSNormRegistration(unittest.TestCase):
 
 class TestGlmChunkedCrossEntropy(unittest.TestCase):
 
+    @unittest.skipUnless(is_torch_musa_available(), 'requires a MUSA device')
+    def test_chunked_head_loss_predictions_and_gradients(self):
+        from swift.model.models.glm_musa_cross_entropy import _ChunkedLinearCrossEntropy
+
+        torch.manual_seed(42)
+        hidden = torch.randn(2, 23, 64, device='musa', dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.randn(128, 64, device='musa', dtype=torch.bfloat16, requires_grad=True)
+        labels = torch.randint(128, (2, 23), device='musa')
+        labels[:, :4] = -100
+        logits = torch.nn.functional.linear(hidden, weight)
+        reference = torch.nn.functional.cross_entropy(logits.flatten(0, 1).float(), labels.flatten())
+        loss, predictions = _ChunkedLinearCrossEntropy.apply(hidden, weight, labels, 16)
+        torch.testing.assert_close(loss, reference, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(predictions, logits.argmax(dim=-1))
+        grads = torch.autograd.grad(loss * 0.25, (hidden, weight))
+        expected = torch.autograd.grad(reference * 0.25, (hidden, weight))
+        for grad, target in zip(grads, expected):
+            relative_error = (grad.float() - target.float()).norm() / target.float().norm()
+            self.assertLess(relative_error.item(), 0.01)
+
     def test_loss_and_logits_gradient(self):
         from transformers.loss.loss_utils import ForCausalLMLoss
 
