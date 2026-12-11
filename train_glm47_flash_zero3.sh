@@ -2,13 +2,14 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# The 40 fixed 8202-token samples give one full global batch of 32 per epoch.
+# The 40 fixed 8202-token samples give one full global batch of 32 at microbatch 4.
+# With drop_last enabled, microbatch 8 on eight cards needs at least 64 samples.
 # Use --max_steps 10 for the ten-step benchmark.
 # Set MUSA_PROFILE=1 to export a CPU+MUSA Chrome trace for the inclusive
 # MUSA_PROFILE_START_STEP..MUSA_PROFILE_END_STEP range. The defaults are 1..1
 # on rank 0, and MUSA_PROFILE_DIR defaults to output_dir/profiler.
 # Set MUSA_PROFILE_RECORD_SHAPES=1 for input shapes and MUSA_PROFILE_WITH_STACK=1 for call stacks.
-# flash_attention_3 uses MATE for both attention passes on MUSA.
+# Set MUSA_MATE_ATTN_BWD=false to use stock MATE backward for the dense S8202 workload.
 # musa_mate uses MATE grouped GEMMs for both expert passes.
 # --tf32 true enables TF32 for muDNN and MUSA matmul in each training process.
 # Use --experts_impl eager to compare against the original expert implementation.
@@ -31,6 +32,7 @@ export MUSA_PROFILE_RECORD_SHAPES=${MUSA_PROFILE_RECORD_SHAPES:-0}
 export MUSA_PROFILE_WITH_STACK=${MUSA_PROFILE_WITH_STACK:-0}
 # Use torch_musa RMSNorm, MLA RoPE and SwiGLU; keep the existing top-4 fusion.
 export MUSA_NATIVE_GLM_KERNELS=${MUSA_NATIVE_GLM_KERNELS:-true}
+export MUSA_MATE_ATTN_BWD=${MUSA_MATE_ATTN_BWD:-true}
 export MUSA_ROPE=${MUSA_ROPE:-true}
 export MUSA_MOE_COMBINE=${MUSA_MOE_COMBINE:-true}
 export MUSA_MOE_COMBINE_BACKWARD=${MUSA_MOE_COMBINE_BACKWARD:-true}

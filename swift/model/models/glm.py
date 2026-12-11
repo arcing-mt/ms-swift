@@ -531,6 +531,9 @@ class Glm4MoeLiteLoader(ModelLoader):
             ALL_EXPERTS_FUNCTIONS.register(self.experts_impl, partial(glm_mate_experts, native_forward=native_forward))
         model = super().get_model(model_dir, *args, **kwargs)
         native = get_env_args('musa_native_glm_kernels', bool, False)
+        if get_env_args('musa_mate_attn_bwd', bool, False) and model.config._attn_implementation == 'flash_attention_3':
+            from .glm_musa_attention import register_glm_mate_backward
+            register_glm_mate_backward()
         if get_env_args('musa_chunked_ce', bool, False):
             from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
 
