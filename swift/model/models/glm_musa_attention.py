@@ -42,14 +42,16 @@ def _dense_backward(q, k, v, out, dout, softmax_lse):
     dq, dk, dv = (torch.empty_like(t) for t in (q, k, v))
     # Reuse one sequence's temporary tensors on the caller's stream, independently of microbatch size.
     stats = q.new_empty((1, 20, 8202, 2), dtype=torch.float32)
-    packed_do = q.new_empty((1, 20, 8202, 256))
+    packed_do = q.new_empty((20, 65, 2, 128, 128))
+    # All sequences have the same 10 valid rows in the last 128-row tile.
+    packed_do[:, -1, :, 8202 % 128:, :].zero_()
     dq_accum = q.new_empty((1, 20, 8256, 256), dtype=torch.float32)
     for i in range(q.size(0)):
         seq = slice(i, i + 1)
         prepare(out[seq], dout[seq], None, None, packed_do, softmax_lse[seq], stats, 8202)
         dq_accum.zero_()
-        backward(q[seq], k[seq], v[seq], out[seq], dq_accum, dk[seq], dv[seq], packed_do.transpose(1, 2), None, None,
-                 None, None, stats, 8202, -1, 0, 0.0, 0.0625, 0.0625 * 1.44269504)
+        backward(q[seq], k[seq], v[seq], out[seq], dq_accum, dk[seq], dv[seq], packed_do, None, None, None, None, stats,
+                 8202, -1, 0, 0.0, 0.0625, 0.0625 * 1.44269504)
         write_dq(dq_accum, None, None, dq[seq])
     return dq, dk, dv
 
@@ -69,7 +71,8 @@ def register_glm_mate_backward():
         p = call.arguments
         if not _supported(p):
             return original(*args, **kwargs)
-        logger.info_once(f'Using GLM-4.7 S8202 MATE attention backward with microbatch {p["q"].size(0)}.')
+        logger.info_once(
+            f'Using GLM-4.7 S8202 MATE backward (tiled dO, reordered dQ) with microbatch {p["q"].size(0)}.')
         return _dense_backward(*(p[key] for key in ('q', 'k', 'v', 'out', 'dout', 'softmax_lse')))
 
     dispatch._swift_glm47_backward = True

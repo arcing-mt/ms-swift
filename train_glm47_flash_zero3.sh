@@ -9,7 +9,8 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # MUSA_PROFILE_START_STEP..MUSA_PROFILE_END_STEP range. The defaults are 1..1
 # on rank 0, and MUSA_PROFILE_DIR defaults to output_dir/profiler.
 # Set MUSA_PROFILE_RECORD_SHAPES=1 for input shapes and MUSA_PROFILE_WITH_STACK=1 for call stacks.
-# Set MUSA_MATE_ATTN_BWD=false to use stock MATE backward for the dense S8202 workload.
+# MUSA_MATE_ATTN_BWD defaults to the S8202 backward with 128-row dO tiles and reordered dQ atomics.
+# Set it to false to use stock MATE.
 # musa_mate uses MATE grouped GEMMs for both expert passes.
 # --tf32 true enables TF32 for muDNN and MUSA matmul in each training process.
 # Use --experts_impl eager to compare against the original expert implementation.
