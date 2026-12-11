@@ -1240,7 +1240,9 @@ class SwiftMixin:
                 preds = logits.argmax(dim=-1)
                 metrics = compute_acc(preds, labels)
         elif task_type == 'causal_lm':
-            preds = logits.argmax(dim=-1)
+            preds = getattr(outputs, 'token_predictions', None)
+            if preds is None:
+                preds = logits.argmax(dim=-1)
             if self.template.sequence_parallel_size > 1:
                 # Gather preds and labels across the sp group
                 if isinstance(preds, np.ndarray):

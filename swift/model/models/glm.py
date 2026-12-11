@@ -537,10 +537,16 @@ class Glm4MoeLiteLoader(ModelLoader):
         if get_env_args('musa_chunked_ce', bool, False):
             from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
 
-            from .glm_musa_cross_entropy import glm_chunked_causal_lm_loss
+            from .glm_musa_cross_entropy import glm_chunked_causal_lm_loss, register_chunked_linear_ce
             if isinstance(model, Glm4MoeLiteForCausalLM):
                 model.loss_function = glm_chunked_causal_lm_loss
-                logger.info('Enabled MUSA FP32 cross-entropy in chunks of 256 logit rows.')
+                chunk_size = get_env_args('musa_linear_ce_chunk_size', int, 0)
+                if chunk_size < 0:
+                    raise ValueError('MUSA_LINEAR_CE_CHUNK_SIZE must be nonnegative.')
+                if chunk_size:
+                    register_chunked_linear_ce(model, chunk_size)
+                else:
+                    logger.info('Enabled MUSA FP32 cross-entropy in chunks of 256 logit rows.')
         if self.experts_impl in ('musa_mate', 'musa_mate_backward'):
             from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteExperts
             expert_options = {

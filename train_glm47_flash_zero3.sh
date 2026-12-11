@@ -41,6 +41,7 @@ export MUSA_MOE_SWIGLU=${MUSA_MOE_SWIGLU:-true}
 export MUSA_MOE_DISPATCH_BACKWARD=${MUSA_MOE_DISPATCH_BACKWARD:-true}
 export MUSA_MOE_DIRECT_OUTPUT=${MUSA_MOE_DIRECT_OUTPUT:-true}
 export MUSA_CHUNKED_CE=${MUSA_CHUNKED_CE:-true}
+export MUSA_LINEAR_CE_CHUNK_SIZE=${MUSA_LINEAR_CE_CHUNK_SIZE:-2560}
 export PYTORCH_MUSA_ALLOC_CONF=${PYTORCH_MUSA_ALLOC_CONF:-expandable_segments:True}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 export TOKENIZERS_PARALLELISM=false
@@ -51,7 +52,18 @@ if [[ ${MUSA_CE_ALLGATHER:-1} == 1 ]]; then
     callbacks+=(musa_ce_allgather)
 fi
 
-exec "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=8 \
+topology=(--standalone --nnodes=1 --nproc-per-node=8)
+if [[ ${NNODES:-1} != 1 ]]; then
+    topology=(
+        --nnodes="$NNODES"
+        --nproc-per-node=8
+        --node-rank="${NODE_RANK:?Set NODE_RANK to the zero-based rank of this node}"
+        --master-addr="${MASTER_ADDR:?Set MASTER_ADDR to the rank 0 host}"
+        --master-port="${MASTER_PORT:?Set MASTER_PORT to the shared rendezvous port}"
+    )
+fi
+
+exec "$python" -m torch.distributed.run "${topology[@]}" \
     --module swift.cli.sft \
     --model "$model_dir" \
     --dataset "$dataset" \
@@ -59,7 +71,7 @@ exec "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node
     --torch_dtype bfloat16 --bf16 true --tf32 true --optimizer musa_fused_adamw \
     --attn_impl flash_attention_3 --experts_impl musa_mate --gradient_checkpointing true \
     --callbacks "${callbacks[@]}" \
-    --max_length 8202 --per_device_train_batch_size 4 --gradient_accumulation_steps 1 \
+    --max_length 8202 --per_device_train_batch_size 5 --gradient_accumulation_steps 1 \
     --num_train_epochs 1 --learning_rate 1e-5 \
     --strict true --split_dataset_ratio 0 --logging_steps 1 --save_strategy no \
     --dataloader_num_workers 0 --dataloader_drop_last true --report_to none \

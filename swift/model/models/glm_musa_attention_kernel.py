@@ -16,7 +16,7 @@ def make_backward():
     """One dense BF16 causal sequence. Split the last 10 query rows from the full 64-row tiles."""
     dim, block_M, block_N = 256, 64, 64
     dtype = 'bfloat16'
-    log2e = 1.44269504
+    score_log2_scale = 0.0625 * 1.44269504
     batch = 1
     heads_q = 20
     heads_kv = heads_q
@@ -249,6 +249,8 @@ def make_backward():
             dSt_shared = T.alloc_shared([block_M, block_N], dtype)
             dS_shared = T.alloc_shared([block_M, block_N], dtype)
 
+            # Release each 128-column Q or dO buffer once its own SQMMA has finished.
+            # Barriers for P and dS still protect both half-tile reads.
             bar_k = T.alloc_barrier(arrive_count=producer_threads)
             bar_kt = T.alloc_barrier(arrive_count=producer_threads)
             bar_vt = T.alloc_barrier(arrive_count=producer_threads)
@@ -540,6 +542,8 @@ def make_backward():
                             transpose_A=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qa0_free[stage_consumer1])
                         _annotate_sqmma(dOb_shared_1, k_major=False, continuity=dim // 4)
                         T.gemm(
                             Pt_shared,
@@ -551,7 +555,6 @@ def make_backward():
                             policy=T.GemmWarpPolicy.FullCol,
                         )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qa0_free[stage_consumer1])
                         T.barrier_arrive(bar_qa1_free[stage_consumer1])
                         T.barrier_arrive(bar_p_free[stage_consumer1])
 
@@ -685,6 +688,8 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qb0_free[stage_consumer0])
                         _annotate_sqmma(dOa_shared_1, k_major=True)
                         T.gemm(
                             dOa_shared_1,
@@ -694,8 +699,6 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
-                        for i in T.Parallel(block_M):
-                            lse_buffer[i] = T.if_then_else(T.isfinite(lse_buffer[i]), lse_buffer[i], 2**30)
 
                         if ((bx + 2 * qpair) * 64) < causal_q_mask_end:
                             for i, j in T.Parallel(block_M, block_N):
@@ -705,9 +708,9 @@ def make_backward():
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
 
                         for i, j in T.Parallel(block_M, block_N):
-                            accs_accum[i, j] = accs_accum[i, j] * rln2_scale
-                        for i, j in T.Parallel(block_M, block_N):
-                            accs_accum[i, j] = T.exp2(accs_accum[i, j] - lse_buffer[i] * log2e)
+                            accs_accum[i, j] = T.exp2(
+                                T.call_pure_extern('float32', 'fmaf', accs_accum[i, j], score_log2_scale,
+                                                   lse_buffer[i]))
 
                         T.copy(accs_accum, accs_cast)
                         T.barrier_wait(
@@ -721,7 +724,6 @@ def make_backward():
                         T.sync_warp()
                         T.barrier_arrive(bar_p_ready[stage_consumer0])
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qb0_free[stage_consumer0])
                         T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i in T.Parallel(block_M):
                             T.copy(
@@ -772,6 +774,8 @@ def make_backward():
                             transpose_A=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_doa0_free[stage_consumer0])
                         _annotate_sqmma(Qb_shared_1, k_major=False, continuity=dim // 4)
                         T.gemm(
                             dSt_shared,
@@ -782,7 +786,6 @@ def make_backward():
                             policy=T.GemmWarpPolicy.FullCol,
                         )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_doa0_free[stage_consumer0])
                         T.barrier_arrive(bar_doa1_free[stage_consumer0])
                         T.barrier_arrive(bar_dst_free[stage_consumer0])
                         T.barrier_arrive(bar_consumer0_sync[stage_consumer0])
@@ -840,6 +843,8 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qb0_free[stage_consumer0])
                         _annotate_sqmma(dOa_shared_1, k_major=True)
                         T.gemm(
                             dOa_shared_1,
@@ -849,8 +854,6 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
-                        for i in T.Parallel(block_M):
-                            lse_buffer[i] = T.if_then_else(T.isfinite(lse_buffer[i]), lse_buffer[i], 2**30)
 
                         if ((bx + 2 * qpair + 1) * 64) < causal_q_mask_end:
                             for i, j in T.Parallel(block_M, block_N):
@@ -860,9 +863,9 @@ def make_backward():
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
 
                         for i, j in T.Parallel(block_M, block_N):
-                            accs_accum[i, j] = accs_accum[i, j] * rln2_scale
-                        for i, j in T.Parallel(block_M, block_N):
-                            accs_accum[i, j] = T.exp2(accs_accum[i, j] - lse_buffer[i] * log2e)
+                            accs_accum[i, j] = T.exp2(
+                                T.call_pure_extern('float32', 'fmaf', accs_accum[i, j], score_log2_scale,
+                                                   lse_buffer[i]))
 
                         T.copy(accs_accum, accs_cast)
                         T.barrier_wait(
@@ -876,7 +879,6 @@ def make_backward():
                         T.sync_warp()
                         T.barrier_arrive(bar_p_ready[stage_consumer0])
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qb0_free[stage_consumer0])
                         T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i in T.Parallel(block_M):
                             T.copy(
@@ -927,6 +929,8 @@ def make_backward():
                             transpose_A=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_doa0_free[stage_consumer0])
                         _annotate_sqmma(Qb_shared_1, k_major=False, continuity=dim // 4)
                         T.gemm(
                             dSt_shared,
@@ -937,7 +941,6 @@ def make_backward():
                             policy=T.GemmWarpPolicy.FullCol,
                         )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_doa0_free[stage_consumer0])
                         T.barrier_arrive(bar_doa1_free[stage_consumer0])
                         T.barrier_arrive(bar_dst_free[stage_consumer0])
                         T.barrier_arrive(bar_consumer0_sync[stage_consumer0])
@@ -996,6 +999,8 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qb0_free[stage_consumer0])
                         _annotate_sqmma(dOa_shared_1, k_major=True)
                         T.gemm(
                             dOa_shared_1,
@@ -1005,8 +1010,6 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
-                        for i in T.Parallel(block_M):
-                            lse_buffer[i] = T.if_then_else(T.isfinite(lse_buffer[i]), lse_buffer[i], 2**30)
 
                         if (8128) < causal_q_mask_end:
                             for i, j in T.Parallel(block_M, block_N):
@@ -1016,9 +1019,9 @@ def make_backward():
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
 
                         for i, j in T.Parallel(block_M, block_N):
-                            accs_accum[i, j] = accs_accum[i, j] * rln2_scale
-                        for i, j in T.Parallel(block_M, block_N):
-                            accs_accum[i, j] = T.exp2(accs_accum[i, j] - lse_buffer[i] * log2e)
+                            accs_accum[i, j] = T.exp2(
+                                T.call_pure_extern('float32', 'fmaf', accs_accum[i, j], score_log2_scale,
+                                                   lse_buffer[i]))
 
                         T.copy(accs_accum, accs_cast)
                         T.barrier_wait(
@@ -1032,7 +1035,6 @@ def make_backward():
                         T.sync_warp()
                         T.barrier_arrive(bar_p_ready[stage_consumer0])
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qb0_free[stage_consumer0])
                         T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i in T.Parallel(block_M):
                             T.copy(
@@ -1083,6 +1085,8 @@ def make_backward():
                             transpose_A=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_doa0_free[stage_consumer0])
                         _annotate_sqmma(Qb_shared_1, k_major=False, continuity=dim // 4)
                         T.gemm(
                             dSt_shared,
@@ -1093,7 +1097,6 @@ def make_backward():
                             policy=T.GemmWarpPolicy.FullCol,
                         )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_doa0_free[stage_consumer0])
                         T.barrier_arrive(bar_doa1_free[stage_consumer0])
                         T.barrier_arrive(bar_dst_free[stage_consumer0])
                         T.barrier_arrive(bar_consumer0_sync[stage_consumer0])
@@ -1152,6 +1155,8 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qb0_free[stage_consumer0])
                         _annotate_sqmma(dOa_shared_1, k_major=True)
                         T.gemm(
                             dOa_shared_1,
@@ -1162,9 +1167,8 @@ def make_backward():
                             policy=T.GemmWarpPolicy.FullRow,
                         )
                         for i in T.Parallel(block_M):
-                            lse_buffer[i] = T.if_then_else(T.isfinite(lse_buffer[i]), lse_buffer[i], 2**30)
-                        for i in T.Parallel(block_M):
-                            lse_buffer[i] = T.if_then_else(q_start + i < end_seq_q, lse_buffer[i], 2**30)
+                            lse_buffer[i] = T.if_then_else(q_start + i < end_seq_q, lse_buffer[i], 2**30 *
+                                                           (-1.44269504))
                         if (bx == 128):
                             for i, j in T.Parallel(block_M, block_N):
                                 accs_accum[i, j] = T.if_then_else(
@@ -1181,9 +1185,9 @@ def make_backward():
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
 
                         for i, j in T.Parallel(block_M, block_N):
-                            accs_accum[i, j] = accs_accum[i, j] * rln2_scale
-                        for i, j in T.Parallel(block_M, block_N):
-                            accs_accum[i, j] = T.exp2(accs_accum[i, j] - lse_buffer[i] * log2e)
+                            accs_accum[i, j] = T.exp2(
+                                T.call_pure_extern('float32', 'fmaf', accs_accum[i, j], score_log2_scale,
+                                                   lse_buffer[i]))
 
                         T.copy(accs_accum, accs_cast)
                         T.barrier_wait(
@@ -1197,7 +1201,6 @@ def make_backward():
                         T.sync_warp()
                         T.barrier_arrive(bar_p_ready[stage_consumer0])
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qb0_free[stage_consumer0])
                         T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i in T.Parallel(block_M):
                             T.copy(
@@ -1257,6 +1260,8 @@ def make_backward():
                             transpose_A=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_doa0_free[stage_consumer0])
                         _annotate_sqmma(Qb_shared_1, k_major=False, continuity=dim // 4)
                         T.gemm(
                             dSt_shared,
@@ -1267,7 +1272,6 @@ def make_backward():
                             policy=T.GemmWarpPolicy.FullCol,
                         )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_doa0_free[stage_consumer0])
                         T.barrier_arrive(bar_doa1_free[stage_consumer0])
                         T.barrier_arrive(bar_dst_free[stage_consumer0])
                         T.barrier_arrive(bar_consumer0_sync[stage_consumer0])
@@ -1334,7 +1338,7 @@ def make_backward():
     compile_flags=JIT_COMPILE_FLAGS,
 )
 def make_prepare():
-    """Compute FP32 row deltas, interleave them with LSE and pack dO for the two SQMMA consumers."""
+    """Pack dO and store each row's negative base-2 LSE and FP32 delta for the backward kernel."""
     dim, threads, dtype = 256, 640, 'bfloat16'
     heads = T.dynamic('heads')
     batch = T.dynamic('batch')
@@ -1415,7 +1419,8 @@ def make_prepare():
             delta_local[0] += T.shfl_xor(delta_local[0], 1)
             if lane_idx == 0:
                 if valid_q:
-                    Stats[0, by, q_slot, 0] = InputLse[0, by, q_slot]
+                    value = InputLse[0, by, q_slot]
+                    Stats[0, by, q_slot, 0] = T.if_then_else(T.isfinite(value), value, 2**30) * (-1.44269504)
                     Stats[0, by, q_slot, 1] = delta_local[0]
 
     return compute_delta_kernel

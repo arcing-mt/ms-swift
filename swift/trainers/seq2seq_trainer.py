@@ -139,6 +139,12 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
                 logger.warning_once('The cross_entropy loss function defined in Liger Kernel will not '
                                     'take effect, potentially leading to increased GPU memory consumption.')
             labels = inputs.pop('labels')
+        if (not return_outputs and self.model.training and self.args.tuner_type == 'full'
+                and getattr(self.model, '_musa_linear_ce_chunk_size', 0) and 'labels' in inputs
+                and inputs['labels'].device.type == 'musa'):
+            inputs['return_token_predictions'] = True
+            logger.info_once(f'Using MUSA chunked LM head and cross-entropy, {self.model._musa_linear_ce_chunk_size} '
+                             'token rows per chunk.')
         outputs = self.template.compute_sft_loss(model, inputs, num_items_in_batch=num_items_in_batch, trainer=self)
         mode = 'train' if self.model.training else 'eval'
         if getattr(outputs, 'aux_loss', None) is not None:
@@ -242,7 +248,8 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
             if mode == 'eval' and self.template.sequence_parallel_size > 1:
                 loss /= self.template.sequence_parallel_size
 
-        if (outputs.logits is not None and labels is not None and self.args.tuner_backend != 'unsloth'):
+        if ((outputs.logits is not None or getattr(outputs, 'token_predictions', None) is not None)
+                and labels is not None and self.args.tuner_backend != 'unsloth'):
             cu_seqlens = None
             if self.template.padding_free and self.args.acc_strategy == 'seq':
                 cu_seqlens = self.get_cu_seqlens(text_position_ids, inputs.get('logits_to_keep'))
