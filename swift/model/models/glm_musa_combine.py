@@ -62,19 +62,28 @@ class WeightedCombine4(torch.autograd.Function):
 
 
 @triton.jit
-def _combine_backward(DY, V, W, TOKENS, DV, PRODUCTS, WIDTH: tl.constexpr, GS0, GS1, VS0, VS1, WS, TS,
-                      BLOCK: tl.constexpr):
+def _combine_backward(DY, V, W, TOKENS, DV, DW, WIDTH: tl.constexpr, GS0, GS1, VS0, VS1, WS, TS, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    mask = col < WIDTH
     token = tl.load(TOKENS + row * TS).to(tl.int64)
-    grad = tl.load(DY + token * GS0 + col * GS1, mask, 0).to(tl.float32)
     if DV is not None:
         weight = tl.load(W + row * WS)
-        tl.store(DV + row * WIDTH + col, grad * weight, mask)
-    if PRODUCTS is not None:
-        value = tl.load(V + row * VS0 + col * VS1, mask, 0).to(tl.float32)
-        tl.store(PRODUCTS + row * WIDTH + col, grad * value, mask)
+    # One program owns the whole row. Accumulate four consecutive FP32 products
+    # per lane in order across tiles before reducing the lane sums.
+    dot = tl.full((BLOCK // 4, ), 0, tl.float32)
+    for start in range(0, WIDTH, BLOCK):
+        col = start + tl.arange(0, BLOCK)
+        mask = col < WIDTH
+        grad = tl.load(DY + token * GS0 + col * GS1, mask, 0).to(tl.float32)
+        if DV is not None:
+            tl.store(DV + row * WIDTH + col, grad * weight, mask)
+        if DW is not None:
+            value = tl.load(V + row * VS0 + col * VS1, mask, 0).to(tl.float32)
+            even, odd = tl.split(tl.reshape(grad * value, (BLOCK // 2, 2)))
+            p0, p2 = tl.split(tl.reshape(even, (BLOCK // 4, 2)))
+            p1, p3 = tl.split(tl.reshape(odd, (BLOCK // 4, 2)))
+            dot = dot + p0 + p1 + p2 + p3
+    if DW is not None:
+        tl.store(DW + row, tl.sum(dot, axis=0))
 
 
 class WeightedCombine4FusedBackward(WeightedCombine4):
@@ -86,23 +95,23 @@ class WeightedCombine4FusedBackward(WeightedCombine4):
             return WeightedCombine4.backward(ctx, dy)
         rows, width = values.shape
         dvalues = values.new_empty((rows, width)) if ctx.needs_input_grad[0] else None
-        products = values.new_empty((rows, width), dtype=torch.float32) if ctx.needs_input_grad[1] else None
-        block = min(1024, triton.next_power_of_2(width))
+        dweights = weights.new_empty((rows, 1)) if ctx.needs_input_grad[1] else None
+        # Four columns per lane, from one to eight warps per row.
+        block = min(1024, triton.next_power_of_2(max(128, width)))
         with torch.musa.device(values.device):
-            _combine_backward[(rows, triton.cdiv(width, block))](
+            _combine_backward[(rows, )](
                 dy,
                 values,
                 weights,
                 token_ids,
                 dvalues,
-                products,
+                dweights,
                 width,
                 *dy.stride(),
                 *values.stride(),
                 weights.stride(0),
                 token_ids.stride(0),
                 block,
+                num_warps=block // 128,
                 enable_fp_fusion=False)
-        # Use the same FP32 reduction as the original routing-weight gradient.
-        dweights = products.sum(-1, keepdim=True) if products is not None else None
         return dvalues, dweights, None, None

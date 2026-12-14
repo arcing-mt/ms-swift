@@ -3,6 +3,44 @@ import torch
 import torch.nn.functional as F
 
 
+class _PackKV(torch.autograd.Function):
+    """Keep V as a view and assemble the packed projection gradient in one allocation."""
+
+    @staticmethod
+    def forward(ctx, projected, k_rot, key_dim, value_dim):
+        batch, _, seq, _ = projected.shape
+        ctx.key_dim = key_dim
+        ctx.shape = projected.shape
+        kv = projected.view(batch, seq, -1, key_dim + value_dim).transpose(1, 2)
+        key, value = kv.split((key_dim, value_dim), dim=-1)
+        out = projected.new_empty((*key.shape[:-1], key_dim + k_rot.size(-1)))
+        out[..., :key_dim].copy_(key)
+        out[..., key_dim:].copy_(k_rot.expand(-1, key.size(1), -1, -1))
+        return out, value
+
+    @staticmethod
+    def backward(ctx, dk, dv):
+        dx = dr = None
+        if ctx.needs_input_grad[0]:
+            batch, heads, seq, value_dim = dv.shape
+            dx = dv.new_empty((batch, seq, heads, ctx.key_dim + value_dim))
+            dx[..., :ctx.key_dim].copy_(dk[..., :ctx.key_dim].transpose(1, 2))
+            dx[..., ctx.key_dim:].copy_(dv.transpose(1, 2))
+            dx = dx.view(ctx.shape)
+        if ctx.needs_input_grad[1]:
+            # The rotary key was shared across heads in forward.
+            dr = dk[..., ctx.key_dim:].sum(1, keepdim=True)
+        return dx, dr, None, None
+
+
+def expand_kv(self, kv_nope, k_rot):
+    if not (self.training and torch.is_grad_enabled() and kv_nope.device.type == 'musa' and kv_nope.device
+            == k_rot.device and kv_nope.dtype == k_rot.dtype == torch.bfloat16 and kv_nope.ndim == k_rot.ndim == 4
+            and kv_nope.shape[:3] == k_rot.shape[:3] and kv_nope.size(1) == 1 and kv_nope.numel()):
+        return type(self).expand_kv(self, kv_nope, k_rot)
+    return _PackKV.apply(self.kv_b_proj(kv_nope), k_rot, self.qk_nope_head_dim, self.v_head_dim)
+
+
 def native_rms_norm(self, x):
     if x.device.type == 'musa' and x.dtype == self.weight.dtype == torch.bfloat16:
         return torch.rms_norm(x, (x.shape[-1], ), self.weight, self.variance_epsilon)

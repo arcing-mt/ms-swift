@@ -858,7 +858,8 @@ App参数继承于[部署参数](#部署参数), [Web-UI参数](#web-ui参数)�
 - 在 MUSA 上训练 GLM-4.7-Flash 时，可通过 `--experts_impl musa_sorted` 按专家对路由索引做稳定排序。各专家使用与 eager 相同的投影、激活、路由权重和累加顺序。
 - 安装 MATE 后，`--experts_impl musa_mate` 可在前反向投影中使用分组 GEMM；`musa_mate_backward` 仅在反向使用分组 GEMM，前向使用 eager 投影。两者都在 down_proj 后乘原始路由权重，按专家顺序累加。分组 GEMM 与 eager 投影可能产生数值差异。
 - 对这两种 MATE 专家实现，`--model_kwargs '{"musa_moe_combine": true}'` 可融合 top-4 专家输出的加权与求和。该算子用于 BF16 专家输出和 FP32 路由权重，在 down_proj 后乘权重，保留按专家编号逐次 BF16 舍入的顺序。
-- 在上述 top-4 合并已启用时，`musa_moe_combine_backward` 可将反向中的梯度收集、类型转换和两路乘法融合为一次 Triton 调用。路由权重梯度仍按原顺序使用 PyTorch 的 FP32 求和。`train_glm47_flash_zero3.sh` 默认开启，可用 `MUSA_MOE_COMBINE_BACKWARD=false` 单独关闭。
+- 启用 top-4 合并后，`musa_moe_combine_backward` 在一次 Triton 调用中收集上游梯度、计算专家输出梯度并按行累加 FP32 路由权重梯度，省去整张 FP32 乘积矩阵。内核按实际宽度分块，支持非连续输入。浮点归约顺序可能与 PyTorch 不同。`train_glm47_flash_zero3.sh` 默认开启，设置 `MUSA_MOE_COMBINE_BACKWARD=false` 可关闭。
+- 启动脚本默认开启 `MUSA_KV_DIRECT_BACKWARD=true`。MUSA BF16 训练时直接将非旋转部分的 dK 和 dV 写入 KV 投影梯度，旋转部分沿注意力头求和。批量和序列长度取自输入。设置 `MUSA_KV_DIRECT_BACKWARD=false` 可恢复 Transformers 的 `expand_kv`。
 - 关闭原生模式时，`musa_mlp_swiglu` 启用稠密层和共享专家的 Triton SwiGLU，直接读取独立的 gate 和 up 投影。
 - 关闭原生模式时，`musa_moe_swiglu` 启用路由专家的 Triton SwiGLU，保留原路径的 BF16 舍入，并写回合并的 gate/up 投影梯度。
 - `--model_kwargs '{"musa_moe_dispatch_backward": true}'` 可在这两种 MATE 专家实现的反向传播中，融合每个 token 的四路 BF16 输入梯度累加。算子按专家编号从大到小依次相加，每次加法保留原有的 BF16 舍入。

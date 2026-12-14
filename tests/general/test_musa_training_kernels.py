@@ -34,6 +34,24 @@ class TestGlmRMSNormRegistration(unittest.TestCase):
         torch.testing.assert_close(norm(x), default(x), rtol=0, atol=0)
 
 
+class TestGlmDirectKV(unittest.TestCase):
+
+    def test_packed_kv_layout(self):
+        from swift.model.models.glm_musa_native import _PackKV
+        for batch, seq in [(1, 7), (3, 11)]:
+            projected = torch.randn(batch, 1, seq, 3 * (4 + 6), requires_grad=True)
+            rotary = torch.randn(batch, 1, seq, 2, requires_grad=True)
+            key, value = _PackKV.apply(projected, rotary, 4, 6)
+            k, v = projected.view(batch, seq, 3, 10).transpose(1, 2).split((4, 6), dim=-1)
+            torch.testing.assert_close(key, torch.cat((k, rotary.expand(-1, 3, -1, -1)), dim=-1))
+            torch.testing.assert_close(value, v)
+            dk, dv = torch.randn_like(key), torch.randn_like(value)
+            dx, dr = torch.autograd.grad((key, value), (projected, rotary), (dk, dv))
+            packed = torch.cat((dk[..., :4], dv), dim=-1).transpose(1, 2).reshape_as(projected)
+            torch.testing.assert_close(dx, packed)
+            torch.testing.assert_close(dr, dk[..., 4:].sum(1, keepdim=True))
+
+
 class TestGlmChunkedCrossEntropy(unittest.TestCase):
 
     @unittest.skipUnless(is_torch_musa_available(), 'requires a MUSA device')
@@ -216,6 +234,28 @@ class TestMusaTrainingKernels(unittest.TestCase):
             actual = WeightedCombine4FusedBackward.apply(*args, rows, token_ids)
             grad, = torch.autograd.grad(actual, args[i], dy)
             torch.testing.assert_close(grad, expected[i], atol=0, rtol=0)
+
+    def test_glm4_top4_combine_multi_tile(self):
+        from swift.model.models.glm_musa_combine import WeightedCombine4, WeightedCombine4FusedBackward
+
+        torch.manual_seed(42)
+        tokens = 71
+        rows = torch.randperm(tokens * 4, device='musa').view(tokens, 4)
+        token_ids = rows.new_empty(tokens * 4)
+        token_ids[rows] = torch.arange(tokens, device='musa')[:, None]
+        weights = torch.rand(tokens * 4, 1, device='musa', dtype=torch.float32, requires_grad=True)
+        for width, stride in ((2048, 1), (2051, 2)):
+            with self.subTest(width=width, stride=stride):
+                values = torch.randn(tokens * 4, width * stride, device='musa', dtype=torch.bfloat16)
+                values = values[:, ::stride].requires_grad_()
+                dy = torch.randn(tokens, width * stride, device='musa', dtype=values.dtype)[:, ::stride]
+                args = (values, weights, rows, token_ids)
+                ref = WeightedCombine4.apply(*args)
+                out = WeightedCombine4FusedBackward.apply(*args)
+                expected = torch.autograd.grad(ref, (values, weights), dy)
+                actual = torch.autograd.grad(out, (values, weights), dy)
+                for result, target in zip(actual, expected):
+                    torch.testing.assert_close(result, target, atol=0, rtol=0)
 
     def test_glm4_router_ties_and_group_selection(self):
         try:

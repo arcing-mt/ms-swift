@@ -534,6 +534,15 @@ class Glm4MoeLiteLoader(ModelLoader):
         if get_env_args('musa_mate_attn_bwd', bool, False) and model.config._attn_implementation == 'flash_attention_3':
             from .glm_musa_attention import register_glm_mate_backward
             register_glm_mate_backward()
+        if get_env_args('musa_kv_direct_backward', bool, False):
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteAttention
+            from types import MethodType
+
+            from .glm_musa_native import expand_kv
+            attentions = [m for m in model.modules() if isinstance(m, Glm4MoeLiteAttention) and hasattr(m, 'expand_kv')]
+            for module in attentions:
+                module.expand_kv = MethodType(expand_kv, module)
+            logger.info(f'Enabled direct KV backward for {len(attentions)} GLM-4 MoE Lite attention modules.')
         if get_env_args('musa_chunked_ce', bool, False):
             from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
 
