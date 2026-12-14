@@ -851,6 +851,11 @@ App参数继承于[部署参数](#部署参数), [Web-UI参数](#web-ui参数)�
 
 ### glm4_moe_lite
 
+- `train_glm47_flash_zero3.sh` 默认开启 Attention Offload，设置 `MUSA_ATTN_OFFLOAD=0` 可关闭。启用时，每个 rank 将选中层的 MATE 注意力输出（BF16）和 softmax LSE（FP32）异步写入本机锁页内存，checkpoint 重算时读回，保留 QKV 重算和 MATE 反向。要求开启梯度检查点，使用 `flash_attention_3` 且注意力 dropout 为 0。参数不合法、未调用指定 MATE 接口、超出预算或缓存未命中都会报错退出。
+  - `MUSA_ATTN_OFFLOAD_LAYERS=all` 选择全部层。填正整数 N 时只缓存前 N 层，其余层正常重算。
+  - `MUSA_ATTN_OFFLOAD_BUDGET_GIB=24` 限制每个 rank 的锁页缓存张量总大小。每卡 5 条、每条 8202 token、47 层时约需 18.53 GiB/rank，8 卡合计约 148.2 GiB，另需预留分配器和其他进程的内存。
+  - `MUSA_ATTN_OFFLOAD_D2H_DEPTH=2` 控制写出时保留的在途层数，最小为 1。`MUSA_ATTN_OFFLOAD_PREFETCH=1` 控制反向预取层数，设为 0 时按需读回，最大为选中层数。增大这两个值会增加显存占用。
+  - 多机时各节点使用相同的 offload 参数，按原脚本设置 `NNODES`、`NODE_RANK`、`MASTER_ADDR` 和 `MASTER_PORT`。现有 CE AllGather 只支持单机，多机需显式设置 `MUSA_CE_ALLGATHER=0`。请保证数据够一个全局批次。
 - `train_glm47_flash_zero3.sh` 通过 `MUSA_NATIVE_GLM_KERNELS=true` 为 BF16 训练启用 `torch_musa` 的 `torch.rms_norm`、MLA 模式的 `torch.rope` 和 `F.swish_glu`。SwiGLU 覆盖稠密层、共享专家和 MATE 路由专家。MoE top-4 合并和分发反向继续使用已有 Triton 实现。设置 `MUSA_NATIVE_GLM_KERNELS=false` 可关闭这一组原生算子。
 - 其他训练入口可通过 `--model_kwargs '{"musa_native_glm_kernels": true}'` 启用相同原生算子。可分别用 `MUSA_RMS_NORM=false`、`MUSA_ROPE=false`、`MUSA_MLP_SWIGLU=false` 或 `MUSA_MOE_SWIGLU=false` 关闭对应算子。原生 MLA RoPE 用于默认未缩放的位置编码。
 - 关闭原生模式时，可单独启用 `musa_rms_norm` 或 `musa_rope` 使用保留 GLM 舍入顺序的 Triton RMSNorm 或交错式 RoPE。独立模型加载默认使用模型自带实现。

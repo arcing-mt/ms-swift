@@ -53,6 +53,21 @@ callbacks=(musa_profiler)
 if [[ ${MUSA_CE_ALLGATHER:-1} == 1 ]]; then
     callbacks+=(musa_ce_allgather)
 fi
+# Set MUSA_ATTN_OFFLOAD=0 to recompute attention instead of caching output and LSE.
+if [[ ${MUSA_ATTN_OFFLOAD:-1} == 1 ]]; then
+    callbacks+=(musa_attn_offload)
+    export MUSA_ATTN_OFFLOAD_LAYERS=${MUSA_ATTN_OFFLOAD_LAYERS-all}
+    export MUSA_ATTN_OFFLOAD_BUDGET_GIB=${MUSA_ATTN_OFFLOAD_BUDGET_GIB-24}
+    export MUSA_ATTN_OFFLOAD_D2H_DEPTH=${MUSA_ATTN_OFFLOAD_D2H_DEPTH-2}
+    export MUSA_ATTN_OFFLOAD_PREFETCH=${MUSA_ATTN_OFFLOAD_PREFETCH-1}
+    if [[ " $* " =~ [[:space:]]--callbacks[=[:space:]] ]]; then
+        echo 'MUSA_ATTN_OFFLOAD is enabled. Remove the --callbacks override.' >&2
+        exit 2
+    fi
+elif [[ $MUSA_ATTN_OFFLOAD != 0 ]]; then
+    echo 'MUSA_ATTN_OFFLOAD must be 1 or 0.' >&2
+    exit 2
+fi
 
 topology=(--standalone --nnodes=1 --nproc-per-node=8)
 if [[ ${NNODES:-1} != 1 ]]; then

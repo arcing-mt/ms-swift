@@ -4,6 +4,7 @@ from .adalora import AdaloraCallback
 from .deepspeed_elastic import DeepspeedElasticCallback, GracefulExitCallback
 from .early_stop import EarlyStopCallback
 from .lisa import LISACallback
+from .musa_attn_offload import MusaAttnOffloadCallback
 from .musa_ce_allgather import MusaCeAllGatherCallback
 from .musa_profiler import MusaProfilerCallback
 from .perf_log import PerfMetricsLogCallback
@@ -16,6 +17,7 @@ callbacks_map = {
     'early_stop': EarlyStopCallback,
     'graceful_exit': GracefulExitCallback,
     'lisa': LISACallback,
+    'musa_attn_offload': MusaAttnOffloadCallback,
     'musa_ce_allgather': MusaCeAllGatherCallback,
     'musa_profiler': MusaProfilerCallback,
     'perf_log': PerfMetricsLogCallback,
