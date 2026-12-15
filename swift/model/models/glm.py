@@ -534,7 +534,25 @@ class Glm4MoeLiteLoader(ModelLoader):
         if get_env_args('musa_mate_attn_bwd', bool, False) and model.config._attn_implementation == 'flash_attention_3':
             from .glm_musa_attention import register_glm_mate_backward
             register_glm_mate_backward()
-        if get_env_args('musa_kv_direct_backward', bool, False):
+        qkv_layout = get_env_args('musa_qkv_layout', bool, False)
+        direct_kv = get_env_args('musa_kv_direct_backward', bool, False)
+        rope = get_env_args('musa_rope', bool, native)
+        if qkv_layout:
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteAttention
+
+            from .glm_musa_qkv import qkv_attention
+            attentions = [m for m in model.modules() if isinstance(m, Glm4MoeLiteAttention)]
+            if not (attentions and native and rope and direct_kv):
+                raise ValueError('MUSA_QKV_LAYOUT requires GLM-4 MoE Lite, native MUSA kernels, RoPE and direct KV')
+            for module in attentions:
+                if (getattr(module, '_patched', False) or not module.config.rope_interleave
+                        or (module.config.rope_parameters or {}).get('rope_type') != 'default'
+                        or module.q_lora_rank is None or module.num_heads % 4
+                        or (module.qk_nope_head_dim, module.qk_rope_head_dim, module.v_head_dim) != (192, 64, 256)):
+                    raise ValueError('MUSA_QKV_LAYOUT requires GLM-4.7-Flash MLA with default interleaved RoPE')
+                patch_module_forward(module, qkv_attention)
+            logger.info(f'Enabled MUSA QKV layout for {len(attentions)} GLM-4 MoE Lite attention modules.')
+        elif direct_kv:
             from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteAttention
             from types import MethodType
 
@@ -576,12 +594,28 @@ class Glm4MoeLiteLoader(ModelLoader):
                     if native and option == 'musa_moe_swiglu':
                         label = 'torch_musa F.swish_glu for routed experts'
                     logger.info(f'Enabled MUSA {label} for {len(experts)} GLM-4 MoE Lite modules.')
-        if get_env_args('musa_mlp_swiglu', bool, native):
-            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteMLP
+        shared = get_env_args('musa_moe_shared', bool, False)
+        swiglu = get_env_args('musa_mlp_swiglu', bool, native)
+        if shared and not (swiglu and native):
+            raise ValueError('MUSA_MOE_SHARED requires native MUSA SwiGLU')
+        if swiglu:
+            from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteMLP, Glm4MoeLiteMoE
+
+            from .glm_musa_native import native_mlp, shared_mlp
             mlps = [m for m in model.modules() if isinstance(m, Glm4MoeLiteMLP) and m.config.hidden_act == 'silu']
-            from .glm_musa_native import native_mlp
+            joined = set()
+            if shared:
+                joined = {m.shared_experts for m in model.modules() if isinstance(m, Glm4MoeLiteMoE)}
+                if not joined or not joined.issubset(mlps):
+                    raise ValueError('MUSA_MOE_SHARED requires GLM-4 MoE Lite shared experts with SiLU')
+                for module in joined:
+                    if (getattr(module, '_patched', False) or module.gate_proj.bias is not None
+                            or module.up_proj.bias is not None):
+                        raise ValueError('MUSA_MOE_SHARED requires unpatched, bias-free gate and up projections')
+                logger.info(f'Enabled joined gate/up for {len(joined)} GLM-4 MoE Lite shared experts.')
             for module in mlps:
-                patch_module_forward(module, native_mlp if native else _glm4_musa_mlp)
+                forward = native_mlp if native else _glm4_musa_mlp
+                patch_module_forward(module, shared_mlp if module in joined else forward)
             impl = 'torch_musa F.swish_glu' if native else 'Triton SwiGLU'
             logger.info(f'Enabled {impl} for {len(mlps)} dense/shared GLM-4 MoE Lite MLPs.')
         if get_env_args('musa_rms_norm', bool, native):
@@ -600,7 +634,7 @@ class Glm4MoeLiteLoader(ModelLoader):
             for module in routers:
                 patch_module_forward(module, _glm4_musa_router)
             logger.info(f'Enabled MUSA single-group routing for {len(routers)} GLM-4 MoE Lite modules.')
-        if get_env_args('musa_rope', bool, native):
+        if rope and not qkv_layout:
             from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteAttention
             count = sum(
                 _patch_glm4_musa_rope(m, native=native) for m in model.modules()

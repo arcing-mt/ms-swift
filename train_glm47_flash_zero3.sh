@@ -39,6 +39,8 @@ export MUSA_MOE_COMBINE=${MUSA_MOE_COMBINE:-true}
 export MUSA_MOE_COMBINE_BACKWARD=${MUSA_MOE_COMBINE_BACKWARD:-true}
 # Write dK and dV directly into the gradient of the packed KV projection.
 export MUSA_KV_DIRECT_BACKWARD=${MUSA_KV_DIRECT_BACKWARD:-true}
+export MUSA_QKV_LAYOUT=${MUSA_QKV_LAYOUT:-true}
+export MUSA_MOE_SHARED=${MUSA_MOE_SHARED:-true}
 export MUSA_MOE_SWIGLU=${MUSA_MOE_SWIGLU:-true}
 export MUSA_MOE_DISPATCH_BACKWARD=${MUSA_MOE_DISPATCH_BACKWARD:-true}
 export MUSA_MOE_DIRECT_OUTPUT=${MUSA_MOE_DIRECT_OUTPUT:-true}
@@ -48,12 +50,17 @@ export PYTORCH_MUSA_ALLOC_CONF=${PYTORCH_MUSA_ALLOC_CONF:-expandable_segments:Tr
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 export TOKENIZERS_PARALLELISM=false
 
-# Set MUSA_CE_ALLGATHER=0 to use the regular MCCL communicator.
+# The early down reduction shares the CE AllGather stream and registered window.
 callbacks=(musa_profiler)
 if [[ ${MUSA_CE_ALLGATHER:-1} == 1 ]]; then
     # Use rank-0 barriers to avoid per-peer CE completion stalls on MCCL 2.11.4.
     export MCCL_ACE_COLL_BACKEND=${MCCL_ACE_COLL_BACKEND:-1}
     callbacks+=(musa_ce_allgather)
+fi
+export MUSA_MOE_AVG=${MUSA_MOE_AVG:-1}
+export MUSA_MOE_EARLY_CE=${MUSA_MOE_EARLY_CE:-1}
+if [[ $MUSA_MOE_AVG != 0 || $MUSA_MOE_EARLY_CE != 0 ]]; then
+    callbacks+=(musa_moe_reduce)
 fi
 # Set MUSA_ATTN_OFFLOAD=0 to recompute attention instead of caching output and LSE.
 if [[ ${MUSA_ATTN_OFFLOAD:-1} == 1 ]]; then
@@ -62,12 +69,13 @@ if [[ ${MUSA_ATTN_OFFLOAD:-1} == 1 ]]; then
     export MUSA_ATTN_OFFLOAD_BUDGET_GIB=${MUSA_ATTN_OFFLOAD_BUDGET_GIB-24}
     export MUSA_ATTN_OFFLOAD_D2H_DEPTH=${MUSA_ATTN_OFFLOAD_D2H_DEPTH-2}
     export MUSA_ATTN_OFFLOAD_PREFETCH=${MUSA_ATTN_OFFLOAD_PREFETCH-1}
-    if [[ " $* " =~ [[:space:]]--callbacks[=[:space:]] ]]; then
-        echo 'MUSA_ATTN_OFFLOAD is enabled. Remove the --callbacks override.' >&2
-        exit 2
-    fi
 elif [[ $MUSA_ATTN_OFFLOAD != 0 ]]; then
     echo 'MUSA_ATTN_OFFLOAD must be 1 or 0.' >&2
+    exit 2
+fi
+
+if (( ${#callbacks[@]} > 1 )) && [[ " $* " =~ [[:space:]]--callbacks[=[:space:]] ]]; then
+    echo 'Remove the --callbacks override when using MUSA training callbacks.' >&2
     exit 2
 fi
 

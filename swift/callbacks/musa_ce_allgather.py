@@ -66,6 +66,7 @@ class _McclAllGather:
         self.lock = Lock()
         self.comm, self.send, self.window = ptr(), ptr(), ptr()
         self.capacity = 0
+        self._bf16_window = None
         store = _get_default_store()
         generation = store.add(f'swift-mccl-ce/generation/{self.rank}', 1)
         self.store = dist.PrefixStore(f'swift-mccl-ce/{generation}', store)
@@ -91,6 +92,7 @@ class _McclAllGather:
         self.store.wait([f'{phase}/{r}' for r in range(self.world_size)])
 
     def _release_window(self):
+        self._bf16_window = None
         if self.window:
             self.deregister(self.comm, self.window)
             self.window = ctypes.c_void_p()
@@ -124,6 +126,34 @@ class _McclAllGather:
         if async_op:
             return work
         work.wait()
+
+    def prepare_reduce_scatter(self, nbytes):
+        if int(os.environ.get('MCCL_ACE_LARGE_SIZE_THRESHOLD', 1 << 30)) <= nbytes:
+            raise ValueError('Early CE ReduceScatter requires the MCCL copy/atomic path')
+        ptr, size, integer = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
+        self.scatter = _bind(
+            ctypes.CDLL('libmccl.so.2'), 'mcclReduceScatter', ptr, ptr, size, integer, integer, ptr, ptr)
+        if nbytes > self.capacity:
+            self._reserve(nbytes)
+        self._sync_ranks('ce_down_setup')
+
+    def reduce_scatter_avg(self, grad, output):
+        # Both collectives use the same lock and stream, so the registered buffer is reused in submission order.
+        with self.lock:
+            if grad.nbytes > self.capacity or grad.dtype != torch.bfloat16 or grad.device != self.device:
+                raise ValueError('Expected a BF16 down gradient fitting the registered CE window')
+            if self._bf16_window is None:
+                storage = torch._C._construct_storage_from_data_pointer(self.send.value, self.device, self.capacity)
+                self._bf16_window = torch.empty(
+                    0, device=self.device, dtype=torch.bfloat16).set_(storage, 0, (self.capacity // 2, ), (1, ))
+                if self._bf16_window.data_ptr() != self.send.value:
+                    raise RuntimeError('BF16 staging tensor does not alias the registered CE window')
+            self.stream.wait_stream(torch.musa.current_stream(self.device))
+            with torch.musa.stream(self.stream):
+                # ACE supports SUM for BF16. Pre-divide exactly once while staging the full gradient.
+                torch.div(grad, self.world_size, out=self._bf16_window[:grad.numel()])
+                self.scatter(self.send, output.data_ptr(), output.numel(), 9, 0, self.comm, self.stream)
+                return self.stream.record_event()
 
     def close(self):
         self._sync_ranks('close')

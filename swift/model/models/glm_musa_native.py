@@ -47,6 +47,34 @@ def native_rms_norm(self, x):
     return type(self).forward(self, x)
 
 
+class _SharedGateUp(torch.autograd.Function):
+    """Join gate/up projection and dW while retaining the two original dX products."""
+
+    @staticmethod
+    def forward(ctx, x, gate, up):
+        ctx.save_for_backward(x, gate, up)
+        return x.matmul(torch.cat((gate, up), 0).t())
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, dy):
+        x, gate, up = ctx.saved_tensors
+        dg, du = dy.chunk(2, -1)
+        dx = du.matmul(up).add_(dg.matmul(gate))
+        dw = dy.reshape(-1, dy.size(-1)).t().matmul(x.reshape(-1, x.size(-1)))
+        return dx, *dw.chunk(2, 0)
+
+
+def shared_mlp(self, x):
+    if not self.training:
+        return type(self).forward(self, x)
+    gate, up = self.gate_proj.weight, self.up_proj.weight
+    if not (x.device.type == 'musa' and x.dtype == gate.dtype == up.dtype == torch.bfloat16
+            and gate.shape == up.shape == (self.intermediate_size, self.hidden_size)):
+        raise ValueError('MUSA_MOE_SHARED requires gathered BF16 gate and up weights on MUSA')
+    return self.down_proj(F.swish_glu(_SharedGateUp.apply(x, gate, up)))
+
+
 def native_mlp(self, x):
     if x.device.type != 'musa' or x.dtype != torch.bfloat16:
         return type(self).forward(self, x)
