@@ -51,6 +51,8 @@ export TOKENIZERS_PARALLELISM=false
 # Set MUSA_CE_ALLGATHER=0 to use the regular MCCL communicator.
 callbacks=(musa_profiler)
 if [[ ${MUSA_CE_ALLGATHER:-1} == 1 ]]; then
+    # Use rank-0 barriers to avoid per-peer CE completion stalls on MCCL 2.11.4.
+    export MCCL_ACE_COLL_BACKEND=${MCCL_ACE_COLL_BACKEND:-1}
     callbacks+=(musa_ce_allgather)
 fi
 # Set MUSA_ATTN_OFFLOAD=0 to recompute attention instead of caching output and LSE.
