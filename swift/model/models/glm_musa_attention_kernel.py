@@ -31,6 +31,8 @@ def make_backward():
     consumer0_threads = 256
     consumer1_threads = 256
     producer_threads = 128
+    # All producers stage K/V. Only one warp issues the repeated Q/dO TMA copies.
+    tma_threads = 32
     threads = consumer0_threads + consumer1_threads + producer_threads
     consumer1_start = consumer0_threads
     producer_start = consumer0_threads + consumer1_threads
@@ -163,6 +165,14 @@ def make_backward():
                         ),
                     )
 
+    @T.macro
+    def add_dq_tail(out, frag, batch_idx, head, row, offset, group):
+        # One 16-row slice, four of the eight 8-column groups in each 64-column half.
+        for i, t in T.Parallel(16, 64):
+            g = (t // 8) % 4 + group
+            j = (t // 32) * 64 + (g % 2) * 32 + (g // 2) * 8 + t % 8
+            T.atomic_add(out[batch_idx, head, row + offset + i, dim // 2 + j], frag[offset + i, j])
+
     @T.prim_func
     def glm47_attention_bwd(
             Q: q_type,  # type: ignore
@@ -191,8 +201,11 @@ def make_backward():
                 batch,
                 threads=threads,
         ) as (physical_x, by, bz):
-            bx = T.if_then_else(physical_x % 2 == 0, physical_x // 2,
-                                T.ceildiv(max_seq_kv, block_N) - 1 - physical_x // 2)
+            # At 184 KiB of shared memory per block, S5000 can run 60 blocks at once.
+            # Issue KV tiles 59..0 then 60..128. This groups nearby Q/dO reads and
+            # pairs long causal loops with shorter ones as the first wave finishes.
+            first_wave = 60
+            bx = T.if_then_else(physical_x < first_wave, first_wave - 1 - physical_x, physical_x)
             T.assume(qk_dim <= dim)
             T.assume(v_dim <= dim)
             T.assume(dk_dim <= dim)
@@ -249,31 +262,32 @@ def make_backward():
             dSt_shared = T.alloc_shared([block_M, block_N], dtype)
             dS_shared = T.alloc_shared([block_M, block_N], dtype)
 
-            # Release each 128-column Q or dO buffer once its own SQMMA has finished.
+            # Release halves independently where possible. QK has one wait for both
+            # halves of Qa, so a single barrier frees both for the aliased dOb loads.
             # Barriers for P and dS still protect both half-tile reads.
             bar_k = T.alloc_barrier(arrive_count=producer_threads)
             bar_kt = T.alloc_barrier(arrive_count=producer_threads)
             bar_vt = T.alloc_barrier(arrive_count=producer_threads)
-            bar_qa0_ready = T.alloc_barrier(arrive_count=[producer_threads, producer_threads])
-            bar_qb0_ready = T.alloc_barrier(arrive_count=[producer_threads, producer_threads])
-            bar_doa0_ready = T.alloc_barrier(arrive_count=[producer_threads, producer_threads])
-            bar_dob0_ready = T.alloc_barrier(arrive_count=[producer_threads, producer_threads])
+            bar_qa0_ready = T.alloc_barrier(arrive_count=[tma_threads, tma_threads])
+            bar_qa1_ready = T.alloc_barrier(arrive_count=[tma_threads, tma_threads])
+            bar_qb0_ready = T.alloc_barrier(arrive_count=[tma_threads, tma_threads])
+            bar_doa0_ready = T.alloc_barrier(arrive_count=[tma_threads, tma_threads])
+            bar_dob0_ready = T.alloc_barrier(arrive_count=[tma_threads, tma_threads])
             bar_qa0_free = T.alloc_barrier(arrive_count=[consumer1_threads, consumer1_threads])
             bar_qa1_free = T.alloc_barrier(arrive_count=[consumer1_threads, consumer1_threads])
             bar_qb0_free = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
             bar_qb1_free = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
+            # Both dK waits precede the next dOa load. Waiting for dOa before dP
+            # thus also protects dSt from being overwritten while dK reads it.
             bar_doa0_free = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
             bar_doa1_free = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
-            bar_dob0_free = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
-            bar_dob1_free = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
+            bar_dob_free = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
             bar_p_ready = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
             bar_p_free = T.alloc_barrier(arrive_count=[consumer1_threads, consumer1_threads])
             bar_ds_ready = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
             bar_ds_free = T.alloc_barrier(arrive_count=[consumer1_threads, consumer1_threads])
             bar_dst_ready = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
-            bar_dst_free = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
 
-            bar_consumer0_sync = T.alloc_barrier(arrive_count=[consumer0_threads, consumer0_threads])
             bar_setup_free = T.alloc_barrier(arrive_count=consumer0_threads + consumer1_threads)
 
             T.sync_threads()
@@ -402,106 +416,104 @@ def make_backward():
                     T.async_copy_wait_group(0)
                     T.barrier_arrive(bar_kt)
                     T.barrier_arrive(bar_vt)
-                    for q_start in range(
-                            q_loop_start,
-                            q_loop_end,
-                            block_M,
-                    ):
-                        T.barrier_wait(
-                            bar_qa0_free[prev_stage_producer],
-                            prev_phase_producer,
-                        )
-                        _annotate_sqmma(Qa_shared_0, k_major=True)
-                        T.tma_copy(
-                            q_block(Q, bz, q_start, begin_seq_q, by, 0),
-                            Qa_shared_0,
-                            barrier=bar_qa0_ready[stage_producer],
-                        )
+                    if tid < producer_start + tma_threads:
+                        for q_start in range(
+                                q_loop_start,
+                                q_loop_end,
+                                block_M,
+                        ):
+                            T.barrier_wait(
+                                bar_qa0_free[prev_stage_producer],
+                                prev_phase_producer,
+                            )
+                            _annotate_sqmma(Qa_shared_0, k_major=True)
+                            T.tma_copy(
+                                q_block(Q, bz, q_start, begin_seq_q, by, 0),
+                                Qa_shared_0,
+                                barrier=bar_qa0_ready[stage_producer],
+                            )
+                            T.barrier_arrive(bar_qa0_ready[stage_producer])
 
-                        T.barrier_wait(
-                            bar_qa1_free[prev_stage_producer],
-                            prev_phase_producer,
-                        )
-                        _annotate_sqmma(Qa_shared_1, k_major=True)
-                        T.tma_copy(
-                            q_block(Q, bz, q_start, begin_seq_q, by, dim // 2),
-                            Qa_shared_1,
-                            barrier=bar_qa0_ready[stage_producer],
-                        )
-                        T.barrier_arrive(bar_qa0_ready[stage_producer])
+                            T.barrier_wait(
+                                bar_qa1_free[prev_stage_producer],
+                                prev_phase_producer,
+                            )
+                            _annotate_sqmma(Qa_shared_1, k_major=True)
+                            T.tma_copy(
+                                q_block(Q, bz, q_start, begin_seq_q, by, dim // 2),
+                                Qa_shared_1,
+                                barrier=bar_qa1_ready[stage_producer],
+                            )
+                            T.barrier_arrive(bar_qa1_ready[stage_producer])
 
-                        T.barrier_wait(
-                            bar_doa0_free[prev_stage_producer],
-                            prev_phase_producer,
-                        )
-                        _annotate_sqmma(dOa_shared_0, k_major=True)
-                        T.tma_copy(
-                            do_block(dO, q_start, begin_seq_q, by, 0),
-                            dOa_shared_0,
-                            barrier=bar_doa0_ready[stage_producer],
-                        )
+                            T.barrier_wait(
+                                bar_doa0_free[prev_stage_producer],
+                                prev_phase_producer,
+                            )
+                            _annotate_sqmma(dOa_shared_0, k_major=True)
+                            T.tma_copy(
+                                do_block(dO, q_start, begin_seq_q, by, 0),
+                                dOa_shared_0,
+                                barrier=bar_doa0_ready[stage_producer],
+                            )
 
-                        T.barrier_wait(
-                            bar_doa1_free[prev_stage_producer],
-                            prev_phase_producer,
-                        )
-                        _annotate_sqmma(dOa_shared_1, k_major=True)
-                        T.tma_copy(
-                            do_block(dO, q_start, begin_seq_q, by, dim // 2),
-                            dOa_shared_1,
-                            barrier=bar_doa0_ready[stage_producer],
-                        )
-                        T.barrier_arrive(bar_doa0_ready[stage_producer])
+                            T.barrier_wait(
+                                bar_doa1_free[prev_stage_producer],
+                                prev_phase_producer,
+                            )
+                            _annotate_sqmma(dOa_shared_1, k_major=True)
+                            T.tma_copy(
+                                do_block(dO, q_start, begin_seq_q, by, dim // 2),
+                                dOa_shared_1,
+                                barrier=bar_doa0_ready[stage_producer],
+                            )
+                            T.barrier_arrive(bar_doa0_ready[stage_producer])
 
-                        T.barrier_wait(
-                            bar_dob0_free[stage_producer],
-                            phase_producer,
-                        )
-                        _annotate_sqmma(dOb_shared_0, k_major=False, continuity=dim // 4)
-                        T.tma_copy(
-                            do_block(dO, q_start, begin_seq_q, by, 0),
-                            dOb_shared_0,
-                            barrier=bar_dob0_ready[stage_producer],
-                        )
+                            T.barrier_wait(
+                                bar_dob_free[stage_producer],
+                                phase_producer,
+                            )
+                            _annotate_sqmma(dOb_shared_0, k_major=False, continuity=dim // 4)
+                            T.tma_copy(
+                                do_block(dO, q_start, begin_seq_q, by, 0),
+                                dOb_shared_0,
+                                barrier=bar_dob0_ready[stage_producer],
+                            )
 
-                        T.barrier_wait(
-                            bar_dob1_free[stage_producer],
-                            phase_producer,
-                        )
-                        _annotate_sqmma(dOb_shared_1, k_major=False, continuity=dim // 4)
-                        T.tma_copy(
-                            do_block(dO, q_start, begin_seq_q, by, dim // 2),
-                            dOb_shared_1,
-                            barrier=bar_dob0_ready[stage_producer],
-                        )
-                        T.barrier_arrive(bar_dob0_ready[stage_producer])
+                            _annotate_sqmma(dOb_shared_1, k_major=False, continuity=dim // 4)
+                            T.tma_copy(
+                                do_block(dO, q_start, begin_seq_q, by, dim // 2),
+                                dOb_shared_1,
+                                barrier=bar_dob0_ready[stage_producer],
+                            )
+                            T.barrier_arrive(bar_dob0_ready[stage_producer])
 
-                        T.barrier_wait(
-                            bar_qb0_free[stage_producer],
-                            phase_producer,
-                        )
-                        _annotate_sqmma(Qb_shared_0, k_major=False, continuity=dim // 4)
-                        T.tma_copy(
-                            q_block(Q, bz, q_start, begin_seq_q, by, 0),
-                            Qb_shared_0,
-                            barrier=bar_qb0_ready[stage_producer],
-                        )
+                            T.barrier_wait(
+                                bar_qb0_free[stage_producer],
+                                phase_producer,
+                            )
+                            _annotate_sqmma(Qb_shared_0, k_major=False, continuity=dim // 4)
+                            T.tma_copy(
+                                q_block(Q, bz, q_start, begin_seq_q, by, 0),
+                                Qb_shared_0,
+                                barrier=bar_qb0_ready[stage_producer],
+                            )
 
-                        T.barrier_wait(
-                            bar_qb1_free[stage_producer],
-                            phase_producer,
-                        )
-                        _annotate_sqmma(Qb_shared_1, k_major=False, continuity=dim // 4)
-                        T.tma_copy(
-                            q_block(Q, bz, q_start, begin_seq_q, by, dim // 2),
-                            Qb_shared_1,
-                            barrier=bar_qb0_ready[stage_producer],
-                        )
-                        T.barrier_arrive(bar_qb0_ready[stage_producer])
-                        prev_stage_producer = stage_producer
-                        prev_phase_producer = phase_producer
-                        phase_producer = phase_producer ^ stage_producer
-                        stage_producer = stage_producer ^ 1
+                            T.barrier_wait(
+                                bar_qb1_free[stage_producer],
+                                phase_producer,
+                            )
+                            _annotate_sqmma(Qb_shared_1, k_major=False, continuity=dim // 4)
+                            T.tma_copy(
+                                q_block(Q, bz, q_start, begin_seq_q, by, dim // 2),
+                                Qb_shared_1,
+                                barrier=bar_qb0_ready[stage_producer],
+                            )
+                            T.barrier_arrive(bar_qb0_ready[stage_producer])
+                            prev_stage_producer = stage_producer
+                            prev_phase_producer = phase_producer
+                            phase_producer = phase_producer ^ stage_producer
+                            stage_producer = stage_producer ^ 1
                     T.barrier_wait(bar_setup_free, 0)
                 elif tid >= consumer1_start:
                     stage_consumer1 = T.alloc_var(T.int32)
@@ -518,17 +530,20 @@ def make_backward():
                     dv_cast = T.alloc_fragment([block_N, dim // 2], dtype)
                     T.fill(dv_accum_0, 0.0)
                     T.fill(dv_accum_1, 0.0)
+                    # Overlap the last three slices of dq_odd with the next dV and dQ GEMMs.
+                    # They are consumed before the second dQ GEMM overwrites the fragment.
+                    # The final tile has only 10 valid rows, all written in the first 32.
                     for q_start in range(
                             q_loop_start,
                             q_loop_end,
                             block_M,
                     ):
                         T.barrier_wait(
-                            bar_p_ready[stage_consumer1],
+                            bar_dob0_ready[stage_consumer1],
                             phase_consumer1,
                         )
                         T.barrier_wait(
-                            bar_dob0_ready[stage_consumer1],
+                            bar_p_ready[stage_consumer1],
                             phase_consumer1,
                         )
                         _annotate_sqmma(Pt_shared, k_major=False, continuity=block_N)
@@ -542,6 +557,8 @@ def make_backward():
                             transpose_A=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        if q_start > q_loop_start:
+                            add_dq_tail(dQ_accum, dq_odd, bz, by, q_start - begin_seq_q - block_M, 32, 4)
                         T.wait_wgmma(0)
                         T.barrier_arrive(bar_qa0_free[stage_consumer1])
                         _annotate_sqmma(dOb_shared_1, k_major=False, continuity=dim // 4)
@@ -554,6 +571,8 @@ def make_backward():
                             transpose_A=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        if q_start > q_loop_start:
+                            add_dq_tail(dQ_accum, dq_odd, bz, by, q_start - begin_seq_q - block_M, 48, 0)
                         T.wait_wgmma(0)
                         T.barrier_arrive(bar_qa1_free[stage_consumer1])
                         T.barrier_arrive(bar_p_free[stage_consumer1])
@@ -571,6 +590,15 @@ def make_backward():
                             clear_accum=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        if q_start > q_loop_start:
+                            add_dq_tail(dQ_accum, dq_odd, bz, by, q_start - begin_seq_q - block_M, 48, 4)
+                        T.wait_wgmma(0)
+                        local_q_start = q_start - begin_seq_q
+                        # Launch the second GEMM with 16 rows of the first half left to write.
+                        # Visit the eight column groups in 0, 4, 1, 5, 2, 6, 3, 7 order for FP32 atomics.
+                        for i, t in T.Parallel(48, dim // 2):
+                            j = (t // 64) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 4) * 8 + t % 8
+                            T.atomic_add(dQ_accum[bz, by, local_q_start + i, j], dq_accum[i, j])
                         T.gemm(
                             dS_shared,
                             K_shared_1,
@@ -579,16 +607,26 @@ def make_backward():
                             clear_accum=True,
                             policy=T.GemmWarpPolicy.FullCol,
                         )
+                        # Split the remaining 16 rows across the wait and dS release.
+                        # The final tile has only ten valid rows in each half.
+                        if q_start + 48 < q_loop_end:
+                            for i, t in T.Parallel(16, 64):
+                                j = (t // 32) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 2) * 8 + t % 8
+                                T.atomic_add(dQ_accum[bz, by, local_q_start + 48 + i, j], dq_accum[48 + i, j])
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_ds_free[stage_consumer1])
-                        local_q_start = q_start - begin_seq_q
-                        # Visit the eight column groups in 0, 4, 1, 5, 2, 6, 3, 7 order for FP32 atomics.
-                        for i, t in T.Parallel(block_M, dim // 2):
-                            j = (t // 64) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 4) * 8 + t % 8
-                            T.atomic_add(dQ_accum[bz, by, local_q_start + i, j], dq_accum[i, j])
-                        for i, t in T.Parallel(block_M, dim // 2):
+                        for i, t in T.Parallel(16, dim // 2):
                             j = (t // 64) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 4) * 8 + t % 8
                             T.atomic_add(dQ_accum[bz, by, local_q_start + i, dim // 2 + j], dq_odd[i, j])
+                        T.barrier_arrive(bar_ds_free[stage_consumer1])
+                        for i, t in T.Parallel(16, dim // 2):
+                            j = (t // 64) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 4) * 8 + t % 8
+                            T.atomic_add(dQ_accum[bz, by, local_q_start + 16 + i, dim // 2 + j], dq_odd[16 + i, j])
+                        if q_start + 32 < q_loop_end:
+                            add_dq_tail(dQ_accum, dq_odd, bz, by, local_q_start, 32, 0)
+                        if q_start + 48 < q_loop_end:
+                            for i, t in T.Parallel(16, 64):
+                                j = (t // 32) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 2) * 8 + t % 8 + 16
+                                T.atomic_add(dQ_accum[bz, by, local_q_start + 48 + i, j], dq_accum[48 + i, j])
                         phase_consumer1 = phase_consumer1 ^ stage_consumer1
                         stage_consumer1 = stage_consumer1 ^ 1
                     T.copy(dv_accum_0, dv_cast)
@@ -656,6 +694,10 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
+                        T.barrier_wait(
+                            bar_qa1_ready[stage_consumer0],
+                            phase_consumer0,
+                        )
                         _annotate_sqmma(Qa_shared_1, k_major=True)
                         T.gemm(
                             Qa_shared_1,
@@ -672,8 +714,7 @@ def make_backward():
                                 src_robust_desc=meta_desc,
                             )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_dob0_free[stage_consumer0])
-                        T.barrier_arrive(bar_dob1_free[stage_consumer0])
+                        T.barrier_arrive(bar_dob_free[stage_consumer0])
                         T.barrier_wait(
                             bar_doa0_ready[stage_consumer0],
                             phase_consumer0,
@@ -707,6 +748,9 @@ def make_backward():
                                 valid = q_idx + causal_offset >= k_idx
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
 
+                        # Release the dO/Q buffer once dP is complete, before computing P.
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i, j in T.Parallel(block_M, block_N):
                             accs_accum[i, j] = T.exp2(
                                 T.call_pure_extern('float32', 'fmaf', accs_accum[i, j], score_log2_scale,
@@ -723,8 +767,6 @@ def make_backward():
                                 Pt_shared[i, base + lane_value] = accs_cast[i, lane_value * 8 + t]
                         T.sync_warp()
                         T.barrier_arrive(bar_p_ready[stage_consumer0])
-                        T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i in T.Parallel(block_M):
                             T.copy(
                                 Meta[bz, by, ((bx + 2 * qpair) * 64) - begin_seq_q + i, 1],
@@ -746,10 +788,6 @@ def make_backward():
                                 dS_shared[i, base + lane_value] = accs_cast[i, lane_value * 8 + t]
                         T.sync_warp()
                         T.barrier_arrive(bar_ds_ready[stage_consumer0])
-                        T.barrier_wait(
-                            bar_dst_free[prev_stage_consumer0],
-                            prev_phase_consumer0,
-                        )
                         for i, t in T.Parallel(block_M, 8):
                             base = t * L
                             for lane_value in T.vectorized(L):
@@ -787,12 +825,6 @@ def make_backward():
                         )
                         T.wait_wgmma(0)
                         T.barrier_arrive(bar_doa1_free[stage_consumer0])
-                        T.barrier_arrive(bar_dst_free[stage_consumer0])
-                        T.barrier_arrive(bar_consumer0_sync[stage_consumer0])
-                        T.barrier_wait(
-                            bar_consumer0_sync[stage_consumer0],
-                            phase_consumer0,
-                        )
                         prev_stage_consumer0 = stage_consumer0
                         prev_phase_consumer0 = phase_consumer0
                         phase_consumer0 = phase_consumer0 ^ stage_consumer0
@@ -811,6 +843,10 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
+                        T.barrier_wait(
+                            bar_qa1_ready[stage_consumer0],
+                            phase_consumer0,
+                        )
                         _annotate_sqmma(Qa_shared_1, k_major=True)
                         T.gemm(
                             Qa_shared_1,
@@ -827,8 +863,7 @@ def make_backward():
                                 src_robust_desc=meta_desc,
                             )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_dob0_free[stage_consumer0])
-                        T.barrier_arrive(bar_dob1_free[stage_consumer0])
+                        T.barrier_arrive(bar_dob_free[stage_consumer0])
                         T.barrier_wait(
                             bar_doa0_ready[stage_consumer0],
                             phase_consumer0,
@@ -862,6 +897,8 @@ def make_backward():
                                 valid = q_idx + causal_offset >= k_idx
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
 
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i, j in T.Parallel(block_M, block_N):
                             accs_accum[i, j] = T.exp2(
                                 T.call_pure_extern('float32', 'fmaf', accs_accum[i, j], score_log2_scale,
@@ -878,8 +915,6 @@ def make_backward():
                                 Pt_shared[i, base + lane_value] = accs_cast[i, lane_value * 8 + t]
                         T.sync_warp()
                         T.barrier_arrive(bar_p_ready[stage_consumer0])
-                        T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i in T.Parallel(block_M):
                             T.copy(
                                 Meta[bz, by, ((bx + 2 * qpair + 1) * 64) - begin_seq_q + i, 1],
@@ -901,10 +936,6 @@ def make_backward():
                                 dS_shared[i, base + lane_value] = accs_cast[i, lane_value * 8 + t]
                         T.sync_warp()
                         T.barrier_arrive(bar_ds_ready[stage_consumer0])
-                        T.barrier_wait(
-                            bar_dst_free[prev_stage_consumer0],
-                            prev_phase_consumer0,
-                        )
                         for i, t in T.Parallel(block_M, 8):
                             base = t * L
                             for lane_value in T.vectorized(L):
@@ -942,12 +973,6 @@ def make_backward():
                         )
                         T.wait_wgmma(0)
                         T.barrier_arrive(bar_doa1_free[stage_consumer0])
-                        T.barrier_arrive(bar_dst_free[stage_consumer0])
-                        T.barrier_arrive(bar_consumer0_sync[stage_consumer0])
-                        T.barrier_wait(
-                            bar_consumer0_sync[stage_consumer0],
-                            phase_consumer0,
-                        )
                         prev_stage_consumer0 = stage_consumer0
                         prev_phase_consumer0 = phase_consumer0
                         phase_consumer0 = phase_consumer0 ^ stage_consumer0
@@ -967,6 +992,10 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
+                        T.barrier_wait(
+                            bar_qa1_ready[stage_consumer0],
+                            phase_consumer0,
+                        )
                         _annotate_sqmma(Qa_shared_1, k_major=True)
                         T.gemm(
                             Qa_shared_1,
@@ -983,8 +1012,7 @@ def make_backward():
                                 src_robust_desc=meta_desc,
                             )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_dob0_free[stage_consumer0])
-                        T.barrier_arrive(bar_dob1_free[stage_consumer0])
+                        T.barrier_arrive(bar_dob_free[stage_consumer0])
                         T.barrier_wait(
                             bar_doa0_ready[stage_consumer0],
                             phase_consumer0,
@@ -1018,6 +1046,8 @@ def make_backward():
                                 valid = q_idx + causal_offset >= k_idx
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
 
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i, j in T.Parallel(block_M, block_N):
                             accs_accum[i, j] = T.exp2(
                                 T.call_pure_extern('float32', 'fmaf', accs_accum[i, j], score_log2_scale,
@@ -1034,8 +1064,6 @@ def make_backward():
                                 Pt_shared[i, base + lane_value] = accs_cast[i, lane_value * 8 + t]
                         T.sync_warp()
                         T.barrier_arrive(bar_p_ready[stage_consumer0])
-                        T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i in T.Parallel(block_M):
                             T.copy(
                                 Meta[bz, by, (8128) - begin_seq_q + i, 1],
@@ -1057,10 +1085,6 @@ def make_backward():
                                 dS_shared[i, base + lane_value] = accs_cast[i, lane_value * 8 + t]
                         T.sync_warp()
                         T.barrier_arrive(bar_ds_ready[stage_consumer0])
-                        T.barrier_wait(
-                            bar_dst_free[prev_stage_consumer0],
-                            prev_phase_consumer0,
-                        )
                         for i, t in T.Parallel(block_M, 8):
                             base = t * L
                             for lane_value in T.vectorized(L):
@@ -1098,12 +1122,6 @@ def make_backward():
                         )
                         T.wait_wgmma(0)
                         T.barrier_arrive(bar_doa1_free[stage_consumer0])
-                        T.barrier_arrive(bar_dst_free[stage_consumer0])
-                        T.barrier_arrive(bar_consumer0_sync[stage_consumer0])
-                        T.barrier_wait(
-                            bar_consumer0_sync[stage_consumer0],
-                            phase_consumer0,
-                        )
                         prev_stage_consumer0 = stage_consumer0
                         prev_phase_consumer0 = phase_consumer0
                         phase_consumer0 = phase_consumer0 ^ stage_consumer0
@@ -1123,6 +1141,10 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
+                        T.barrier_wait(
+                            bar_qa1_ready[stage_consumer0],
+                            phase_consumer0,
+                        )
                         _annotate_sqmma(Qa_shared_1, k_major=True)
                         T.gemm(
                             Qa_shared_1,
@@ -1139,8 +1161,7 @@ def make_backward():
                                 src_robust_desc=meta_desc,
                             )
                         T.wait_wgmma(0)
-                        T.barrier_arrive(bar_dob0_free[stage_consumer0])
-                        T.barrier_arrive(bar_dob1_free[stage_consumer0])
+                        T.barrier_arrive(bar_dob_free[stage_consumer0])
                         T.barrier_wait(
                             bar_doa0_ready[stage_consumer0],
                             phase_consumer0,
@@ -1184,6 +1205,8 @@ def make_backward():
                                 valid = q_idx + causal_offset >= k_idx
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
 
+                        T.wait_wgmma(0)
+                        T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i, j in T.Parallel(block_M, block_N):
                             accs_accum[i, j] = T.exp2(
                                 T.call_pure_extern('float32', 'fmaf', accs_accum[i, j], score_log2_scale,
@@ -1200,8 +1223,6 @@ def make_backward():
                                 Pt_shared[i, base + lane_value] = accs_cast[i, lane_value * 8 + t]
                         T.sync_warp()
                         T.barrier_arrive(bar_p_ready[stage_consumer0])
-                        T.wait_wgmma(0)
-                        T.barrier_arrive(bar_qb1_free[stage_consumer0])
                         for i in T.Parallel(block_M):
                             T.copy(
                                 Meta[bz, by, q_start - begin_seq_q + i, 1],
@@ -1232,10 +1253,6 @@ def make_backward():
                                 dS_shared[i, base + lane_value] = accs_cast[i, lane_value * 8 + t]
                         T.sync_warp()
                         T.barrier_arrive(bar_ds_ready[stage_consumer0])
-                        T.barrier_wait(
-                            bar_dst_free[prev_stage_consumer0],
-                            prev_phase_consumer0,
-                        )
                         for i, t in T.Parallel(block_M, 8):
                             base = t * L
                             for lane_value in T.vectorized(L):
@@ -1273,12 +1290,6 @@ def make_backward():
                         )
                         T.wait_wgmma(0)
                         T.barrier_arrive(bar_doa1_free[stage_consumer0])
-                        T.barrier_arrive(bar_dst_free[stage_consumer0])
-                        T.barrier_arrive(bar_consumer0_sync[stage_consumer0])
-                        T.barrier_wait(
-                            bar_consumer0_sync[stage_consumer0],
-                            phase_consumer0,
-                        )
                         prev_stage_consumer0 = stage_consumer0
                         prev_phase_consumer0 = phase_consumer0
                         phase_consumer0 = phase_consumer0 ^ stage_consumer0
@@ -1340,7 +1351,7 @@ def make_backward():
 def make_prepare():
     """Pack dO and store each row's negative base-2 LSE and FP32 delta for the backward kernel."""
     dim, threads, dtype = 256, 640, 'bfloat16'
-    heads = T.dynamic('heads')
+    heads = 20
     batch = T.dynamic('batch')
     seqlen_q = T.dynamic('seqlen_q')
     o_stride_b = T.dynamic('o_stride_b')
@@ -1351,7 +1362,9 @@ def make_prepare():
     do_stride_h = T.dynamic('do_stride_h')
     runtime_dim = T.dynamic('runtime_dim')
     num_queries = batch * seqlen_q
-    warps_per_block = threads // 32
+    # Neighboring warps read adjacent heads of the BSHD output and its gradient.
+    heads_per_block = 10
+    rows_per_block = threads // (heads_per_block * 32)
     values_per_lane = dim // 32
     q_shape = (batch, seqlen_q, heads, runtime_dim)
     o_type = T.StridedTensor(q_shape, (o_stride_b, o_stride_s, o_stride_h, 1), dtype)
@@ -1377,11 +1390,11 @@ def make_prepare():
         with T.Kernel(
                 T.ceildiv(
                     num_queries,
-                    warps_per_block,
+                    rows_per_block,
                 ),
-                heads,
+                heads // heads_per_block,
                 threads=threads,
-        ) as (bx, by):
+        ) as (bx, head_group):
             T.assume(runtime_dim <= dim)
             T.assume(runtime_dim % 8 == 0)
             T.assume(o_stride_s % 8 == 0)
@@ -1393,7 +1406,8 @@ def make_prepare():
             tid = T.get_thread_binding()
             warp_idx = tid // 32
             lane_idx = tid % 32
-            q_slot = bx * warps_per_block + warp_idx
+            by = head_group * heads_per_block + warp_idx % heads_per_block
+            q_slot = bx * rows_per_block + warp_idx // heads_per_block
             q_idx = T.alloc_var(T.int32)
             valid_q = T.alloc_var(T.bool)
             q_idx = q_slot
