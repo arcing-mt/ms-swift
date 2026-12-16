@@ -12,18 +12,19 @@ from mate.flash_attention.tilelang._flash_attention_bwd_common import (JIT_COMPI
     verbose=False,
     compile_flags=JIT_COMPILE_FLAGS,
 )
-def make_backward():
-    """One dense BF16 causal sequence. Split the last 10 query rows from the full 64-row tiles."""
+def make_backward(seqlen_q, heads_q):
+    """One dense BF16 causal sequence. Use a reduced score GEMM for tails of up to 16 rows."""
     dim, block_M, block_N = 256, 64, 64
     dtype = 'bfloat16'
     score_log2_scale = 0.0625 * 1.44269504
     batch = 1
-    heads_q = 20
     heads_kv = heads_q
-    # Tail dQ atomics write rows 8192..8207. Keep the head stride aligned to 32 rows.
-    max_seq_q = 8224
-    seqlen_q = 8202
-    seqlen_k = 8202
+    seqlen_k = seqlen_q
+    full_tiles = seqlen_q // block_M
+    tail_start = full_tiles * block_M
+    tail = seqlen_q % block_M
+    first_wave = min(60, full_tiles)
+    max_seq_q = (seqlen_q + 31) // 32 * 32
     accum_dtype = 'float'
     kv_grad_dtype = dtype
     dk_grad_heads = heads_kv
@@ -202,8 +203,8 @@ def make_backward():
         for stripe in T.unroll(4):
             for r, j in T.Parallel(16, dim // 2):
                 i = stripe * 16 + r
-                # Only the first 10 source rows are valid. The first warp covers rows 0 through 15.
-                if r % 8 < 2:
+                # Each group spans eight source rows. The robust descriptor guards the remainder.
+                if r % 8 < (tail + 7) // 8:
                     T.copy(
                         kv_elem(
                             V,
@@ -241,7 +242,7 @@ def make_backward():
         _annotate_sqmma(qa[1, :, :], k_major=True)
         T.gemm(qa[1, :, :], kt[1, :, :], scores, wg_wait=-1, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
 
-    # Only ten query rows remain. One 128-thread group computes the first 16 rows.
+    # One 128-thread group computes the first 16 rows.
     @T.macro
     def score_tail(first, qa, kt, scores, clear):
         _annotate_sqmma(first[0, :, :], k_major=True)
@@ -295,7 +296,7 @@ def make_backward():
             dQ_accum: T.Tensor([batch, heads_q, max_seq_q, dim], accum_dtype),  # type: ignore
             dK: dk_type,  # type: ignore
             dV: dv_type,  # type: ignore
-            dO: T.Tensor([heads_q, 65, 2, 128, 128], dtype),  # type: ignore
+            dO: T.Tensor([heads_q, (seqlen_q + 127) // 128, 2, 128, 128], dtype),  # type: ignore
             cu_seq_q: T.Tensor([batch + 1], T.int32),  # type: ignore
             cu_seq_kv: T.Tensor([batch + 1], T.int32),  # type: ignore
             seqused_q: T.Tensor([batch], T.int32),  # type: ignore
@@ -315,9 +316,8 @@ def make_backward():
                 threads=threads,
         ) as (physical_x, by, bz):
             # At 184 KiB of shared memory per block, S5000 can run 60 blocks at once.
-            # Issue KV tiles 59..0 then 60..128. This groups nearby Q/dO reads and
+            # Reverse only complete KV tiles in the first wave. This groups nearby Q/dO reads and
             # pairs long causal loops with shorter ones as the first wave finishes.
-            first_wave = 60
             bx = T.if_then_else(physical_x < first_wave, first_wave - 1 - physical_x, physical_x)
             T.assume(qk_dim <= dim)
             T.assume(v_dim <= dim)
@@ -484,7 +484,7 @@ def make_backward():
                         if tid == producer_start:
                             load_vt_half(vt_desc, Vt_shared_0, 0, bx, kv_group, bar_kt_vt)
                     else:
-                        # The descriptor covers only complete tiles. Guard the last ten rows.
+                        # The descriptor covers only complete tiles. Guard the partial tile.
                         T.barrier_wait(bar_k, 0)
                         load_vt_tail(V, Vt_shared_0, bz, begin_seq_kv, block_kv_start, kv_group, 0, v_robust_desc)
                         load_vt_tail(V, Vt_shared_1, bz, begin_seq_kv, block_kv_start, kv_group, dim // 2,
@@ -595,7 +595,7 @@ def make_backward():
                     T.fill(dv_accum_1, 0.0)
                     # Overlap 4, 2 and 6 pending dq_odd atomics per lane with the next two dV GEMMs and first dQ GEMM.
                     # They are consumed before the second dQ GEMM overwrites the fragment.
-                    # The final tile has only 10 valid rows, all written in the first 32.
+                    # Drain pending writes after the loop if the final tile extends beyond row 32.
                     for q_start in range(
                             q_loop_start,
                             q_loop_end,
@@ -659,7 +659,7 @@ def make_backward():
                             add_dq_tail(dQ_accum, dq_odd, bz, by, q_start - begin_seq_q - block_M, 48, 4)
                         T.wait_wgmma(0)
                         local_q_start = q_start - begin_seq_q
-                        # The last block has ten valid rows. Write only its first 16-row slice in each half.
+                        # Skip unused slices for small tails.
                         # Launch the second GEMM with 16 rows of the first half left to write.
                         # Permute the eight column groups independently for each 16-row slice.
                         for i, t in T.Parallel(48, dim // 2):
@@ -667,7 +667,7 @@ def make_backward():
                             row = (u % 3) * 16 + i % 16
                             group = ((u // 3) ^ ((u % 3) * 6)) % 8
                             j = (t // 64) * 64 + (group % 2) * 32 + (group // 2) * 8 + t % 8
-                            if u % 3 == 0 or local_q_start != 8192:
+                            if u % 3 == 0 or (tail > 16 and u % 3 == 1) or tail > 32 or local_q_start != tail_start:
                                 T.atomic_add(dQ_accum[bz, by, local_q_start + row, j], dq_accum[row, j])
                         T.gemm(
                             dS_shared,
@@ -678,7 +678,6 @@ def make_backward():
                             policy=T.GemmWarpPolicy.FullCol,
                         )
                         # Split the remaining 16 rows across the wait and dS release.
-                        # The final tile has only ten valid rows in each half.
                         if q_start + 48 < q_loop_end:
                             for i, t in T.Parallel(16, 64):
                                 j = (t // 32) * 64 + ((t // 8) % 2) * 32 + ((t // 16) % 2) * 8 + t % 8
@@ -692,7 +691,7 @@ def make_backward():
                             row = (u % 2) * 16 + i % 16
                             group = (u // 2) ^ (u % 2) ^ 7
                             j = (t // 64) * 64 + (group % 2) * 32 + (group // 2) * 8 + t % 8
-                            if u % 2 == 0 or local_q_start != 8192:
+                            if u % 2 == 0 or tail > 16 or local_q_start != tail_start:
                                 T.atomic_add(dQ_accum[bz, by, local_q_start + row, dim // 2 + j], dq_odd[row, j])
                         if q_start + 32 < q_loop_end:
                             add_dq_tail(dQ_accum, dq_odd, bz, by, local_q_start, 32, 0)
@@ -702,6 +701,12 @@ def make_backward():
                                 T.atomic_add(dQ_accum[bz, by, local_q_start + 48 + i, j], dq_accum[48 + i, j])
                         phase_consumer1 = phase_consumer1 ^ stage_consumer1
                         stage_consumer1 = stage_consumer1 ^ 1
+                    if tail == 0 or tail > 32:
+                        last_row = ((seqlen_q - 1) // block_M) * block_M
+                        add_dq_tail(dQ_accum, dq_odd, bz, by, last_row, 32, 4)
+                        if tail == 0 or tail > 48:
+                            add_dq_tail(dQ_accum, dq_odd, bz, by, last_row, 48, 0)
+                            add_dq_tail(dQ_accum, dq_odd, bz, by, last_row, 48, 4)
                     T.copy(dv_accum_0, dv_cast)
                     store_dv_half(
                         dV,
@@ -760,7 +765,7 @@ def make_backward():
                     T.fill(dk_accum_1, 0.0)
                     dk_cast_0 = T.alloc_fragment([block_N, dim // 2], dtype)
                     dk_cast_1 = T.alloc_fragment([block_N, dim // 2], dtype)
-                    full_pairs = (128 - bx) // 2
+                    full_pairs = (full_tiles - bx) // 2
                     # FullRow SQMMA assigns each lane eight columns in two rows 16 apart.
                     # Low and high bytes mark masked scores for the two rows on the diagonal tile.
                     gap = (tid // 128) * 32 + (tid % 128) // 8 - (tid % 8) * 8
@@ -997,7 +1002,7 @@ def make_backward():
                         T.barrier_arrive(bar_doa1_free)
                         phase_consumer0 = phase_consumer0 ^ stage_consumer0
                         stage_consumer0 = stage_consumer0 ^ 1
-                    if (128 - bx) % 2 == 1:
+                    if (full_tiles - bx) % 2 == 1:
                         last_full_q = (bx + 2 * full_pairs) * block_M
                         T.barrier_wait(
                             bar_qa0_ready[stage_consumer0],
@@ -1031,7 +1036,7 @@ def make_backward():
                             transpose_B=True,
                             policy=T.GemmWarpPolicy.FullRow,
                         )
-                        if bx == 127:
+                        if bx == full_tiles - 1:
                             for i, j in T.Parallel(block_M, block_N):
                                 if i // 16 % 2 == 0:
                                     valid = ((mask >> (j // 8)) & 1) == 0
@@ -1048,7 +1053,7 @@ def make_backward():
                             policy=T.GemmWarpPolicy.FullRow,
                         )
 
-                        if bx == 127:
+                        if bx == full_tiles - 1:
                             for i, j in T.Parallel(block_M, block_N):
                                 if i // 16 % 2 == 1:
                                     valid = ((mask >> (8 + j // 8)) & 1) == 0
@@ -1117,7 +1122,7 @@ def make_backward():
                         T.barrier_arrive(bar_doa1_free)
                         phase_consumer0 = phase_consumer0 ^ stage_consumer0
                         stage_consumer0 = stage_consumer0 ^ 1
-                    for q_start in range(8192, 8202, 64):
+                    for q_start in range(tail_start, seqlen_q, block_M):
                         T.barrier_wait(
                             bar_qa0_ready[stage_consumer0],
                             phase_consumer0,
@@ -1125,14 +1130,20 @@ def make_backward():
                         # The small fragment maps to the first eight registers of each participating lane.
                         tail_accs_accum = T.alloc_fragment([16, block_N], accum_dtype)
                         T.fill(accs_accum, 0.0)
-                        if tid < 128:
-                            score_tail(Qa_first, Qa_split_0, Kt_shared_0, tail_accs_accum, True)
+                        if tail <= 16:
+                            if tid < 128:
+                                score_tail(Qa_first, Qa_split_0, Kt_shared_0, tail_accs_accum, True)
+                        else:
+                            score_half(Qa_first, Qa_split_0, Kt_shared_0, accs_accum, True)
                         T.barrier_wait(
                             bar_qa1_ready[stage_consumer0],
                             phase_consumer0,
                         )
-                        if tid < 128:
-                            score_tail(Qa_split_1, Qa_split_1, Kt_shared_1, tail_accs_accum, False)
+                        if tail <= 16:
+                            if tid < 128:
+                                score_tail(Qa_split_1, Qa_split_1, Kt_shared_1, tail_accs_accum, False)
+                        else:
+                            score_half(Qa_split_1, Qa_split_1, Kt_shared_1, accs_accum, False)
                         for i in T.Parallel(block_M):
                             T.copy(
                                 Meta[bz, by, q_start - begin_seq_q + i, 0],
@@ -1141,7 +1152,7 @@ def make_backward():
                             )
                         T.wait_wgmma(0)
                         T.barrier_arrive(bar_dob_free)
-                        if tid < 128:
+                        if tail <= 16 and tid < 128:
                             for i, j in T.Parallel(16, block_N):
                                 accs_accum[i, j] = tail_accs_accum[i, j]
                         T.barrier_wait(
@@ -1172,7 +1183,7 @@ def make_backward():
                         for i in T.Parallel(block_M):
                             lse_buffer[i] = T.if_then_else(q_start + i < end_seq_q, lse_buffer[i], 2**30 *
                                                            (-1.44269504))
-                        if (bx == 128):
+                        if (bx == full_tiles):
                             for i, j in T.Parallel(block_M, block_N):
                                 accs_accum[i, j] = T.if_then_else(
                                     permuted_kv_valid(begin_seq_kv, block_kv_start, j, end_seq_kv),
@@ -1180,7 +1191,7 @@ def make_backward():
                                     -(2**30),
                                 )
 
-                        if bx == 128:
+                        if bx == full_tiles:
                             for i, j in T.Parallel(block_M, block_N):
                                 valid = i >= perm_n(j, block_N)
                                 accs_accum[i, j] = T.if_then_else(valid, accs_accum[i, j], -(2**30))
@@ -1205,7 +1216,7 @@ def make_backward():
                                 delta_buffer[i],
                                 src_robust_desc=meta_desc,
                             )
-                        if not False and ((bx == 128)):
+                        if not False and ((bx == full_tiles)):
                             for i, j in T.Parallel(block_M, block_N):
                                 dp_accum[i, j] = T.if_then_else(
                                     permuted_kv_valid(begin_seq_kv, block_kv_start, j, end_seq_kv),
@@ -1311,17 +1322,15 @@ def make_backward():
     verbose=False,
     compile_flags=JIT_COMPILE_FLAGS,
 )
-def make_prepare():
+def make_prepare(seqlen_q, heads):
     """Pack dO, compute row statistics and clear the FP32 dQ workspace in independent blocks."""
     dim, threads, dtype = 256, 640, 'bfloat16'
-    heads = 20
     batch = 1
-    seqlen_q = 8202
     o_stride_b = T.dynamic('o_stride_b')
-    o_stride_s = 5120
+    o_stride_s = heads * dim
     o_stride_h = 256
     do_stride_b = T.dynamic('do_stride_b')
-    do_stride_s = 5120
+    do_stride_s = heads * dim
     do_stride_h = 256
     runtime_dim = 256
     # Neighboring warps read adjacent heads of the BSHD output and its gradient.
@@ -1332,21 +1341,21 @@ def make_prepare():
     o_type = T.StridedTensor(q_shape, (o_stride_b, o_stride_s, o_stride_h, 1), dtype)
     do_type = T.StridedTensor(q_shape, (do_stride_b, do_stride_s, do_stride_h, 1), dtype)
 
-    # Walk 10-row blocks backwards per head. The highest tile covers only eight rows.
-    clear_rows = 8208
+    # Walk 10-row blocks backwards per head.
+    clear_rows = (seqlen_q + 15) // 16 * 16
     blocks_per_head = (clear_rows * dim + threads * 4 - 1) // (threads * 4)
-    blocks_per_group = seqlen_q // rows_per_block
-    prepare_blocks = blocks_per_group * (heads // heads_per_block)
+    blocks_per_group = (seqlen_q + rows_per_block - 1) // rows_per_block
+    prepare_blocks = blocks_per_group * ((heads + heads_per_block - 1) // heads_per_block)
     clear_blocks = heads * blocks_per_head
 
     @T.prim_func
     def compute_delta_kernel(
             Output: o_type,  # type: ignore
             dO: do_type,  # type: ignore
-            packed_dO: T.Tensor([heads, 65, 2, 128, 128], dtype),
+            packed_dO: T.Tensor([heads, (seqlen_q + 127) // 128, 2, 128, 128], dtype),
             InputLse: T.Tensor([batch, heads, seqlen_q], 'float'),
             Stats: T.Tensor([batch, heads, seqlen_q, 2], 'float'),
-            Accum: T.Tensor([1, 20, 8224, 256], 'float'),
+            Accum: T.Tensor([1, heads, (seqlen_q + 31) // 32 * 32, 256], 'float'),
     ):
         with T.Kernel(prepare_blocks + clear_blocks, threads=threads) as block:
             # Use streaming stores for the 16-byte writes to avoid displacing cached attention inputs.
@@ -1375,29 +1384,32 @@ def make_prepare():
                 lane_idx = tid % 32
                 by = head_group * heads_per_block + warp_idx % heads_per_block
                 q_slot = bx * rows_per_block + warp_idx // heads_per_block
-                delta_local = T.alloc_local([1], 'float')
-                delta_local[0] = 0.0
-                d_start = lane_idx * values_per_lane
-                output_local = T.alloc_local([values_per_lane], dtype)
-                do_local = T.alloc_local([values_per_lane], dtype)
-                for d_local in T.vectorized(values_per_lane):
-                    output_local[d_local] = Output[0, q_slot, by, d_start + d_local]
-                    do_local[d_local] = dO[0, q_slot, by, d_start + d_local]
-                packed_ptr = T.access_ptr(
-                    packed_dO[by, q_slot // 128, lane_idx // 16, q_slot % 128, (lane_idx % 16) * 8], 'w', extent=8)
-                T.evaluate(T.call_extern('void', 'glm_store_do', packed_ptr, T.access_ptr(do_local[0], 'r', extent=8)))
-                for d_local in range(values_per_lane):
-                    delta_local[0] += T.cast(output_local[d_local], 'float32') * T.cast(do_local[d_local], 'float32')
-                delta_local[0] += T.shfl_xor(delta_local[0], 16)
-                delta_local[0] += T.shfl_xor(delta_local[0], 8)
-                delta_local[0] += T.shfl_xor(delta_local[0], 4)
-                delta_local[0] += T.shfl_xor(delta_local[0], 2)
-                delta_local[0] += T.shfl_xor(delta_local[0], 1)
-                if lane_idx == 0:
-                    value = InputLse[0, by, q_slot]
-                    scaled_lse = T.if_then_else(T.isfinite(value), value, 2**30) * (-1.44269504)
-                    stats_ptr = T.access_ptr(Stats[0, by, q_slot, 0], 'w', extent=2)
-                    T.evaluate(T.call_extern('void', 'glm_write_stats', stats_ptr, scaled_lse, delta_local[0]))
+                if by < heads and q_slot < seqlen_q:
+                    delta_local = T.alloc_local([1], 'float')
+                    delta_local[0] = 0.0
+                    d_start = lane_idx * values_per_lane
+                    output_local = T.alloc_local([values_per_lane], dtype)
+                    do_local = T.alloc_local([values_per_lane], dtype)
+                    for d_local in T.vectorized(values_per_lane):
+                        output_local[d_local] = Output[0, q_slot, by, d_start + d_local]
+                        do_local[d_local] = dO[0, q_slot, by, d_start + d_local]
+                    packed_ptr = T.access_ptr(
+                        packed_dO[by, q_slot // 128, lane_idx // 16, q_slot % 128, (lane_idx % 16) * 8], 'w', extent=8)
+                    T.evaluate(
+                        T.call_extern('void', 'glm_store_do', packed_ptr, T.access_ptr(do_local[0], 'r', extent=8)))
+                    for d_local in range(values_per_lane):
+                        delta_local[0] += (
+                            T.cast(output_local[d_local], 'float32') * T.cast(do_local[d_local], 'float32'))
+                    delta_local[0] += T.shfl_xor(delta_local[0], 16)
+                    delta_local[0] += T.shfl_xor(delta_local[0], 8)
+                    delta_local[0] += T.shfl_xor(delta_local[0], 4)
+                    delta_local[0] += T.shfl_xor(delta_local[0], 2)
+                    delta_local[0] += T.shfl_xor(delta_local[0], 1)
+                    if lane_idx == 0:
+                        value = InputLse[0, by, q_slot]
+                        scaled_lse = T.if_then_else(T.isfinite(value), value, 2**30) * (-1.44269504)
+                        stats_ptr = T.access_ptr(Stats[0, by, q_slot, 0], 'w', extent=2)
+                        T.evaluate(T.call_extern('void', 'glm_write_stats', stats_ptr, scaled_lse, delta_local[0]))
             else:
                 clear_block = block - prepare_blocks
                 head = heads - 1 - clear_block // blocks_per_head
@@ -1416,16 +1428,17 @@ def make_prepare():
     verbose=False,
     compile_flags=JIT_COMPILE_FLAGS,
 )
-def make_pack():
+def make_pack(seqlen_q, heads, seq_major):
     """Convert dQ in reverse head order to read recently accumulated heads first."""
     stride_b = T.dynamic('stride_b')
+    strides = (stride_b, heads * 256, 256, 1) if seq_major else (stride_b, 256, seqlen_q * 256, 1)
 
     @T.prim_func
     def glm47_pack_dq(
-            Accum: T.Tensor([1, 20, 8224, 256], 'float'),  # type: ignore
-            Output: T.StridedTensor([1, 8202, 20, 256], [stride_b, 256, 2099712, 1], 'bfloat16'),  # type: ignore
+            Accum: T.Tensor([1, heads, (seqlen_q + 31) // 32 * 32, 256], 'float'),  # type: ignore
+            Output: T.StridedTensor([1, seqlen_q, heads, 256], strides, 'bfloat16'),  # type: ignore
     ):
-        with T.Kernel(8202 // 3, 20, threads=96) as (bx, by):
+        with T.Kernel((seqlen_q + 2) // 3, heads, threads=96) as (bx, by):
             # Use streaming stores for the 16-byte writes to avoid displacing cached attention inputs.
             T.import_source("""
             __device__ __forceinline__ void glm_write_eight(void* out, const void* src) {
@@ -1434,17 +1447,18 @@ def make_pack():
                 __stcs(reinterpret_cast<float4*>(out), value);
             }
             """)
-            head = 19 - by
+            head = heads - 1 - by
             # Each warp converts one row, storing eight BF16 values per lane.
             tid = T.get_thread_binding()
             row = bx * 3 + tid // 32
-            col = (tid % 32) * 8
-            values = T.alloc_local([8], 'bfloat16')
-            for i in T.vectorized(8):
-                values[i] = T.cast(Accum[0, head, row, col + i], 'bfloat16')
+            if row < seqlen_q:
+                col = (tid % 32) * 8
+                values = T.alloc_local([8], 'bfloat16')
+                for i in T.vectorized(8):
+                    values[i] = T.cast(Accum[0, head, row, col + i], 'bfloat16')
 
-            T.evaluate(
-                T.call_extern('void', 'glm_write_eight', T.access_ptr(Output[0, row, head, col], 'w', extent=8),
-                              T.access_ptr(values[0], 'r', extent=8)))
+                T.evaluate(
+                    T.call_extern('void', 'glm_write_eight', T.access_ptr(Output[0, row, head, col], 'w', extent=8),
+                                  T.access_ptr(values[0], 'r', extent=8)))
 
     return glm47_pack_dq
