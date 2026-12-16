@@ -1361,17 +1361,17 @@ def make_prepare(seqlen_q, heads):
             # Use streaming stores for the 16-byte writes to avoid displacing cached attention inputs.
             T.import_source("""
             __device__ __forceinline__ void glm_clear_four(void* ptr) {
-                __stcs(reinterpret_cast<float4*>(ptr), make_float4(0, 0, 0, 0));
+                *reinterpret_cast<float4*>(ptr) = make_float4(0, 0, 0, 0);
             }
 
             __device__ __forceinline__ void glm_store_do(void* out, const void* src) {
                 float4 value;
                 __builtin_memcpy(&value, src, sizeof(value));
-                __stcs(reinterpret_cast<float4*>(out), value);
+                *reinterpret_cast<float4*>(out) = value;
             }
 
             __device__ __forceinline__ void glm_write_stats(void* ptr, float lse, float delta) {
-                __stcs(reinterpret_cast<float2*>(ptr), make_float2(lse, delta));
+                *reinterpret_cast<float2*>(ptr) = make_float2(lse, delta);
             }
             """)
             T.assume(o_stride_b % 8 == 0)
@@ -1444,7 +1444,7 @@ def make_pack(seqlen_q, heads, seq_major):
             __device__ __forceinline__ void glm_write_eight(void* out, const void* src) {
                 float4 value;
                 __builtin_memcpy(&value, src, sizeof(value));
-                __stcs(reinterpret_cast<float4*>(out), value);
+                *reinterpret_cast<float4*>(out) = value;
             }
             """)
             head = heads - 1 - by
