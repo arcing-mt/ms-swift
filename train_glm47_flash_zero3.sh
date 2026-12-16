@@ -94,7 +94,7 @@ exec "$python" -m torch.distributed.run "${topology[@]}" \
     --module swift.cli.sft \
     --model "$model_dir" \
     --dataset "$dataset" \
-    --tuner_type full --deepspeed zero3 --ddp_backend mccl \
+    --tuner_type full --deepspeed "$repo/swift/config/zero3_glm47_flash.json" --ddp_backend mccl \
     --torch_dtype bfloat16 --bf16 true --tf32 true --optimizer musa_fused_adamw \
     --attn_impl flash_attention_3 --experts_impl musa_mate --gradient_checkpointing true \
     --callbacks "${callbacks[@]}" \

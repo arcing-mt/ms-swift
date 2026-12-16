@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import ctypes
+import json
 import os
 import subprocess
 import torch
@@ -101,6 +102,8 @@ class TestMoEReduce(unittest.TestCase):
         cmd = subprocess.check_output(['bash', str(launcher)], env=env, text=True).split()
         self.assertIn('--nnodes=2', cmd)
         self.assertLess(cmd.index('musa_ce_allgather'), cmd.index('musa_moe_reduce'))
+        config = json.loads(Path(cmd[cmd.index('--deepspeed') + 1]).read_text())
+        self.assertEqual(config['zero_optimization']['reduce_bucket_size'], 33554432)
 
     @unittest.skipUnless(find_spec('deepspeed'), 'requires DeepSpeed')
     def test_multinode_raises(self):

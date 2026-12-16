@@ -36,6 +36,8 @@ class _AttentionCache:
         self.budget = int(budget * _GIB)
         self.host_bytes = 0
         self.host = {}
+        self.expert_hooks = {}
+        self.deferred = None
         self.pending = []
         self.outgoing = deque()
         self.incoming = {}
@@ -83,6 +85,24 @@ class _AttentionCache:
                 t.device == self.compute.device and t.is_contiguous() for t in (output, lse)):
             raise RuntimeError(f'Attention offload layer {index} requires contiguous MUSA BF16 output and FP32 LSE')
         pair = output.detach(), lse.detach()
+        if index in self.expert_hooks:
+            self.deferred = (index, key, pair)
+        else:
+            self._submit(index, key, pair)
+
+    def defer_to_experts(self, index, experts):
+        # Queue D2H after ZeRO's weight dependencies so it overlaps routed expert compute.
+        self.expert_hooks[index] = experts.register_forward_pre_hook(partial(self._before_experts, index))
+
+    def _before_experts(self, index, module, args):
+        if self.deferred is None:  # Checkpoint replay or evaluation.
+            return
+        if self.deferred[0] != index or torch.musa.current_stream() != self.compute:
+            raise RuntimeError(f'Unexpected expert layer or stream for attention offload at layer {index}')
+        self._submit(*self.deferred)
+        self.deferred = None
+
+    def _submit(self, index, key, pair):
         slot = self._slot(index, pair)
         self.outgoing.append((self._copy(slot, pair), pair))
         self.pending.append(key)
@@ -150,6 +170,8 @@ def _checkpoint(cache, index, checkpoint, function, *args, **kwargs):
             _active.reset(token)
         if not called:
             raise RuntimeError(f'Attention offload layer {index} did not call MATE _flash_attn_forward')
+        if cache.deferred is not None:
+            raise RuntimeError(f'Attention offload missed the expert pre-hook at layer {index}')
         return result
 
     return checkpoint(run, *args, **kwargs)
@@ -159,7 +181,7 @@ class MusaAttnOffloadCallback(TrainerCallback):
 
     def on_train_begin(self, args, state, control, model, **kwargs):
         from mate import mha_interface
-        from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteDecoderLayer
+        from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteDecoderLayer, Glm4MoeLiteMoE
 
         layers = [m for m in model.modules() if isinstance(m, Glm4MoeLiteDecoderLayer)]
         if not layers:
@@ -189,6 +211,8 @@ class MusaAttnOffloadCallback(TrainerCallback):
         mha_interface._flash_attn_forward = dispatch
         for index, (layer, checkpoint) in enumerate(self.originals.items()):
             layer._gradient_checkpointing_func = partial(_checkpoint, self.cache, index, checkpoint)
+            if isinstance(layer.mlp, Glm4MoeLiteMoE):
+                self.cache.defer_to_experts(index, layer.mlp.experts)
 
     def on_step_end(self, args, state, control, **kwargs):
         if self.cache.pending or self.cache.completed != self.checked + 1:
@@ -202,6 +226,8 @@ class MusaAttnOffloadCallback(TrainerCallback):
     def on_train_end(self, args, state, control, **kwargs):
         from mate import mha_interface
         mha_interface._flash_attn_forward = self.forward
+        for hook in self.cache.expert_hooks.values():
+            hook.remove()
         for layer, checkpoint in self.originals.items():
             layer._gradient_checkpointing_func = checkpoint
         self.cache.stream.synchronize()

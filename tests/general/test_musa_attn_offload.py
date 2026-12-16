@@ -3,7 +3,7 @@ import os
 import torch
 import unittest
 from transformers.utils import is_torch_musa_available
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from swift.callbacks.musa_attn_offload import _active, _AttentionCache, _checkpoint
 
@@ -22,6 +22,37 @@ class TestAttentionOffload(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'layer 3 did not call MATE'):
             _checkpoint(None, 3, lambda run: run(), lambda: None)
         self.assertIsNone(_active.get())
+
+    def test_expert_copy_timing(self):
+        stream = Mock(device=torch.device('cpu'))
+        with patch.object(torch, 'musa', create=True) as musa, patch.dict(os.environ, clear=True):
+            musa.current_stream.return_value = stream
+            cache = _AttentionCache(3)
+            cache._copy = Mock()
+            cache._slot = Mock()
+            x = torch.zeros(4, dtype=torch.bfloat16)
+            cache.store(0, object(), x, x.float())
+            self.assertEqual(cache._copy.call_count, 1)
+
+            def attention():
+                _active.get()(lambda **kw: (x, x.float()), q=x, k=x, v=x)
+
+            experts = torch.nn.Identity()
+            cache.defer_to_experts(1, experts)
+
+            def layer():
+                attention()
+                self.assertEqual(cache._copy.call_count, 1)
+                experts(x)
+
+            _checkpoint(cache, 1, lambda run: run(), layer)
+            self.assertEqual(cache._copy.call_count, 2)
+            experts(x)
+            self.assertEqual(cache._copy.call_count, 2)
+
+            cache.defer_to_experts(2, torch.nn.Identity())
+            with self.assertRaisesRegex(RuntimeError, 'missed the expert pre-hook'):
+                _checkpoint(cache, 2, lambda run: run(), attention)
 
     @unittest.skipUnless(is_torch_musa_available(), 'requires a MUSA device')
     def test_replay_and_errors(self):
