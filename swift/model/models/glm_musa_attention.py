@@ -10,10 +10,8 @@ logger = get_logger()
 
 @lru_cache(maxsize=1)
 def _kernels():
-    from mate.flash_attention.tilelang._flash_attention_bwd_post import pack_dq_from_accum_ws
-
-    from .glm_musa_attention_kernel import make_backward, make_prepare
-    return (make_prepare(), make_backward(), pack_dq_from_accum_ws(256, is_varlen=False, block_M=8, block_D=256))
+    from .glm_musa_attention_kernel import make_backward, make_pack, make_prepare
+    return make_prepare(), make_backward(), make_pack()
 
 
 def _supported(p):
@@ -45,14 +43,14 @@ def _dense_backward(q, k, v, out, dout, softmax_lse):
     packed_do = q.new_empty((20, 65, 2, 128, 128))
     # All sequences have the same 10 valid rows in the last 128-row tile.
     packed_do[:, -1, :, 8202 % 128:, :].zero_()
-    dq_accum = q.new_empty((1, 20, 8256, 256), dtype=torch.float32)
+    # Match the padded dQ head stride in make_backward.
+    dq_accum = q.new_empty((1, 20, 8224, 256), dtype=torch.float32)
     for i in range(q.size(0)):
         seq = slice(i, i + 1)
-        prepare(out[seq], dout[seq], None, None, packed_do, softmax_lse[seq], stats, 8202)
-        dq_accum.zero_()
+        prepare(out[seq], dout[seq], packed_do, softmax_lse[seq], stats, dq_accum)
         backward(q[seq], k[seq], v[seq], out[seq], dq_accum, dk[seq], dv[seq], packed_do, None, None, None, None, stats,
                  8202, -1, 0, 0.0, 0.0625, 0.0625 * 1.44269504)
-        write_dq(dq_accum, None, None, dq[seq])
+        write_dq(dq_accum, dq[seq])
     return dq, dk, dv
 
 
